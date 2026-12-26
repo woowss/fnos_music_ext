@@ -14,9 +14,11 @@ _ISOLATION_ROOT = Path(os.environ.get("FNMUSIC_TEST_ISOLATION_ROOT", ""))
 assert str(_ISOLATION_ROOT) not in ("", "."), "run through the isolated TEMP runner"
 assert Path(os.environ["FNMUSIC_HOME"]).resolve() == _ISOLATION_ROOT.resolve()
 for _key in ("FNMUSIC_MUSIC_DB", "FNMUSIC_UPSTREAM_SOCK", "FNMUSIC_CACHE_DIR",
-             "FNMUSIC_TEE_SAVE_DIR", "FNMUSIC_RECOMMEND_DIR", "XDG_CACHE_HOME",
+             "FNMUSIC_LIBRARY_DIR", "FNMUSIC_RECOMMEND_DIR", "XDG_CACHE_HOME",
              "XDG_DATA_HOME", "XDG_CONFIG_HOME"):
     assert Path(os.environ[_key]).resolve().is_relative_to(_ISOLATION_ROOT.resolve()), _key
+if os.environ.get("FNMUSIC_TEE_SAVE_DIR"):
+    assert Path(os.environ["FNMUSIC_TEE_SAVE_DIR"]).resolve().is_relative_to(_ISOLATION_ROOT.resolve())
 
 try:
     import fcntl  # noqa: F401

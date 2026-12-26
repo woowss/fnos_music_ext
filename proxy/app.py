@@ -7394,8 +7394,9 @@ async def log_client_requests(request: Request, call_next):
 
 
 @app.get("/_ext/livez")
-async def ext_livez(request: Request):
-    ready = getattr(request.app.state, "takeover_listener_ready", None)
+async def ext_livez(request: Request = None):
+    state = getattr(getattr(request, "app", None), "state", None)
+    ready = getattr(state, "takeover_listener_ready", None) if state is not None else None
     if ready is not None:
         ready.set()
     result = {"ok": True, "service": "fnmusic-ext", "pid": os.getpid()}

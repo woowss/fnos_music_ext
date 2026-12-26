@@ -41,7 +41,9 @@ assert str(_ISOLATION_ROOT) not in ("", "."), "run through the isolated TEMP run
 assert Path(os.environ["FNMUSIC_HOME"]).resolve() == _ISOLATION_ROOT.resolve()
 for _key in ("music_db", "upstream_sock", "cache_dir"):
     assert Path(collection_app.CONF[_key]).resolve().is_relative_to(_ISOLATION_ROOT.resolve()), _key
-assert Path(os.environ["FNMUSIC_TEE_SAVE_DIR"]).resolve().is_relative_to(_ISOLATION_ROOT.resolve())
+assert Path(os.environ["FNMUSIC_LIBRARY_DIR"]).resolve().is_relative_to(_ISOLATION_ROOT.resolve())
+if os.environ.get("FNMUSIC_TEE_SAVE_DIR"):
+    assert Path(os.environ["FNMUSIC_TEE_SAVE_DIR"]).resolve().is_relative_to(_ISOLATION_ROOT.resolve())
 
 
 _FRESH_IMPORT_AND_LIFESPAN = r'''

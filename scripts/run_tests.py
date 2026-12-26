@@ -196,6 +196,7 @@ def run_phase(
                 for sub in ("home", "logs", "cache", "config", "data", "library", "fav", "recommend", "tmp"):
                     (isolated / sub).mkdir(parents=True, exist_ok=True)
                 env.pop("NETEASE_COOKIE", None)
+                env.pop("FNMUSIC_TEE_SAVE_DIR", None)
                 env.update({
                     "HOME": str(isolated / "home"),
                     "XDG_CACHE_HOME": str(isolated / "cache"),
@@ -211,7 +212,6 @@ def run_phase(
                     "FNMUSIC_ALBUM_REGISTRY": str(isolated / "home" / "album_registry.json"),
                     "FNMUSIC_CACHE_DIR": str(isolated / "cache"),
                     "FNMUSIC_LIBRARY_DIR": str(isolated / "library"),
-                    "FNMUSIC_TEE_SAVE_DIR": str(isolated / "library"),
                     "FNMUSIC_FAV_DIR": str(isolated / "fav"),
                     "FNMUSIC_RECOMMEND_DIR": str(isolated / "recommend"),
                     "FNMUSIC_MUSIC_DB": str(isolated / "music.db"),
