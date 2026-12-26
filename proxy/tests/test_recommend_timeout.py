@@ -14,4 +14,4 @@ def test_llm_timeout_env_above_legacy_cap(monkeypatch):
     monkeypatch.setenv("FNMUSIC_LLM_TIMEOUT_S", "1")
     assert recommend.llm_timeout_s() == 5.0
     monkeypatch.delenv("FNMUSIC_LLM_TIMEOUT_S")
-    assert recommend.llm_timeout_s() == 20.0
+    assert recommend.llm_timeout_s() == 60.0

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
 import errno
 import glob
 import hashlib
@@ -28,8 +29,9 @@ import tempfile
 import time
 import contextlib
 import threading
+import weakref
 from collections import OrderedDict
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from typing import Any, AsyncGenerator, Callable, Coroutine, NamedTuple
@@ -50,10 +52,10 @@ except Exception:  # noqa: BLE001
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 
-try:  # 飞牛卷本地/远程判定：staged 落盘的开关依据
-    from .tee_save_mode import should_stage as _should_stage
+try:  # 飞牛卷本地/远程判定：staged 落盘与远程目录迁移跳过的开关依据
+    from .tee_save_mode import is_remote_mount as _is_remote_mount, should_stage as _should_stage
 except ImportError:  # 兼容脚本式启动（无包上下文）
-    from tee_save_mode import should_stage as _should_stage
+    from tee_save_mode import is_remote_mount as _is_remote_mount, should_stage as _should_stage
 
 try:
     from . import recommend as dailyrec
@@ -75,8 +77,10 @@ try:
     from . import publicplaylists as pubpl
     from . import playlistsearch
     from . import transcode as tc
+    from . import playback_cache as pbc
+    from . import playback_cache_policy as pbc_policy
     from . import quality_policy as qp
-    from .cache_gc import purge_rolling, sweep_orphan_lyrics
+    from .cache_gc import sweep_orphan_lyrics
     from .env_merge import (
         NETEASE_PLAYLIST_RECIPIENTS_KEY, env_file_lock, parse_env_file, parse_netease_playlist_recipient_guids,
         render_env, resolve_musicdl_official_search, write_env_atomic,
@@ -105,8 +109,10 @@ except ImportError:  # uvicorn --app-dir proxy
     import publicplaylists as pubpl  # type: ignore
     import playlistsearch  # type: ignore
     import transcode as tc  # type: ignore
+    import playback_cache as pbc  # type: ignore
+    import playback_cache_policy as pbc_policy  # type: ignore
     import quality_policy as qp  # type: ignore
-    from cache_gc import purge_rolling, sweep_orphan_lyrics  # type: ignore
+    from cache_gc import sweep_orphan_lyrics  # type: ignore
     from env_merge import (  # type: ignore
         NETEASE_PLAYLIST_RECIPIENTS_KEY, env_file_lock, parse_env_file, parse_netease_playlist_recipient_guids,
         render_env, resolve_musicdl_official_search, write_env_atomic,
@@ -157,6 +163,17 @@ _LX_ALIASES = {
 _LIBRARY_FILE_LOCK = threading.RLock()
 
 
+def _initial_playback_cache_policy():
+    values = {key: value for key, value in os.environ.items() if key in pbc_policy.WEBUI_SCHEMA}
+    try:
+        return pbc_policy.parse_playback_cache_policy(values), ""
+    except ValueError as exc:
+        return None, str(exc)
+
+
+_INITIAL_PLAYBACK_CACHE_POLICY, _INITIAL_PLAYBACK_CACHE_ERROR = _initial_playback_cache_policy()
+
+
 def _normalize_lx_sources(raw: str) -> list[str]:
     """LX_SOURCES 环境变量 → 规范平台代码列表；空 = 不限制（跟随 lx 服务配置）。"""
     out: list[str] = []
@@ -198,6 +215,16 @@ def _web_search_limit_from_env(raw: str | None, default: int = 50) -> int:
     except (TypeError, ValueError, OverflowError):
         return default
     return value if 1 <= value <= 200 else default
+
+
+def _parse_bool_default_true(raw: str | None) -> "bool | None":
+    """解析默认为 true 的布尔开关；空值回退 True，非法拼写返回 None。"""
+    text = str(raw or "").strip().lower()
+    if not text or text in ("true", "1", "yes", "on"):
+        return True
+    if text in ("false", "0", "no", "off"):
+        return False
+    return None
 
 
 def _initial_musicdl_official_search() -> bool:
@@ -243,6 +270,8 @@ CONF = {
     # 实验开关：新版 musicdl 官方聚合搜索。代理只按它清搜索缓存，不改请求目标。
     "musicdl_official_search": _initial_musicdl_official_search(),
     "lx_direct_play": os.environ.get("FNMUSIC_LX_DIRECT_PLAY", "false").strip().lower() in ("true", "1", "yes", "on"),
+    # 「允许 HTTP」：播放直连是否允许下发 http 直链。默认关闭，http 直链改走 NAS 中转。
+    "direct_allow_http": os.environ.get("FNMUSIC_DIRECT_ALLOW_HTTP", "false").strip().lower() in ("true", "1", "yes", "on"),
     "lx_search_limit": int(os.environ.get("FNMUSIC_LX_SEARCH_LIMIT", "20")),
     "lx_quality": os.environ.get("FNMUSIC_LX_QUALITY", "lossless"),
     "netease_wait_s": float(os.environ.get("FNMUSIC_NETEASE_WAIT_S", "3.0")),
@@ -257,6 +286,8 @@ CONF = {
     # 只能控制单次响应数量；1-200，默认 50。显式分页请求与 App 不受它影响。
     "web_search_result_limit": _web_search_limit_from_env(
         os.environ.get("FNMUSIC_WEB_SEARCH_RESULT_LIMIT")),
+    # 搜索结果显示来源前缀（热重载，管理页可改）：默认开；关闭后隐藏单曲与歌单搜索结果前缀
+    "search_show_source": _parse_bool_default_true(os.environ.get("FNMUSIC_SEARCH_SHOW_SOURCE")) is not False,
     "netease_quality": os.environ.get("FNMUSIC_NETEASE_QUALITY", "lossless"),
     "netease_search_limit": int(os.environ.get("FNMUSIC_NETEASE_SEARCH_LIMIT", "50")),
     "upstream_sock": os.environ.get("FNMUSIC_UPSTREAM_SOCK", "/var/run/trim_music_upstream.socket"),
@@ -270,8 +301,7 @@ CONF = {
     "music_db": os.environ.get(
         "FNMUSIC_MUSIC_DB", "/usr/local/apps/@appdata/trim.music/db/music.db"
     ),
-    # 边听边存：默认开；保存路径空=自动探测飞牛共享曲库，不可用自动回退；
-    # tee_cache_max 仅在关闭边听边存时生效（滚动保留最新 N 首试听缓存）
+    # 边听边存：默认开；保存路径空=自动探测飞牛共享曲库，不可用自动回退
     "tee_save_enabled": os.environ.get("FNMUSIC_TEE_SAVE_ENABLED", "true").lower() in ("true", "1", "yes"),
     "tee_save_dir": os.environ.get("FNMUSIC_TEE_SAVE_DIR", ""),
     "tee_save_by_user": os.environ.get("FNMUSIC_TEE_SAVE_BY_USER", "false").lower() in ("true", "1", "yes"),
@@ -282,12 +312,16 @@ CONF = {
     # 落盘方式（WebUI「目录设置」可改）：auto 按目标目录自动判定，direct 直写，
     # staged 本地中转；非法值回落 auto（tee_save_mode() 内兜底）
     "tee_save_mode": os.environ.get("FNMUSIC_TEE_SAVE_MODE", "auto").strip().lower(),
-    "tee_cache_max": int(os.environ.get("FNMUSIC_TEE_CACHE_MAX", "2")),
+    "playback_cache_policy": _INITIAL_PLAYBACK_CACHE_POLICY,
+    "playback_cache_policy_error": _INITIAL_PLAYBACK_CACHE_ERROR,
     # 收藏/加入歌单自动绑定本地：默认关；在线歌曲收藏后后台自动整轨下载并绑定本地文件，
     # 官方曲库收录后再把收藏/歌单写进官方（成功后删本地映射，避免双列表重复显示）
     "fav_auto_bind": os.environ.get("FNMUSIC_FAV_AUTO_BIND", "false").lower() in ("true", "1", "yes"),
     # 官方绑定轮询窗口（秒）：下载落库后等待官方扫入库并完成官方写入的时间上限
     "official_bind_timeout_s": float(os.environ.get("FNMUSIC_OFFICIAL_BIND_TIMEOUT_S", "120")),
+    # 绑定等待中发现文件已落盘却迟迟未被官方收录（issue #180）：未配置扫描路径时，
+    # 用触发用户自己的登录态请求官方曲库补扫一次。默认开；关闭后只等官方自行扫描。
+    "bind_scan_fallback": os.environ.get("FNMUSIC_BIND_SCAN_FALLBACK", "true").lower() in ("true", "1", "yes"),
     # 边听边存切歌续传：允许并行完成的续传任务上限（防快速跳歌时的下载洪泛；0=关闭续传）
     "tee_handoff_max": int(os.environ.get("FNMUSIC_TEE_HANDOFF_MAX", "3")),
     # 曲库文件命名模板（issue #47）：占位符 {artist}/{title}/{source}，
@@ -312,7 +346,6 @@ CONF = {
     "transcode_hls_time": float(os.environ.get("FNMUSIC_TRANSCODE_HLS_TIME", "10")),
     "transcode_max_sessions": int(os.environ.get("FNMUSIC_TRANSCODE_MAX_SESSIONS", "2")),
     "transcode_ttl_s": float(os.environ.get("FNMUSIC_TRANSCODE_TTL_S", "90")),
-    "transcode_cache_max_mb": int(os.environ.get("FNMUSIC_TRANSCODE_CACHE_MAX_MB", "512")),
     # 下载"标准"档目标码率：官方实测 MP3 320k（prepare quality=standard, FLAC 源 → 320067bps）
     "transcode_dl_bitrate": os.environ.get("FNMUSIC_TRANSCODE_DL_BITRATE", "320k"),
     # 落盘进曲库后通知官方重扫的接口路径（POST）；空=禁用。官方无公开文档，
@@ -719,6 +752,7 @@ _ENV_WATCH_KEYS: dict[str, tuple[str, str]] = {
     "FNMUSIC_MUSICDL_DIRECT_PLAY": ("musicdl_direct_play", "direct_bool"),
     "FNMUSIC_MUSICDL_OFFICIAL_SEARCH": ("musicdl_official_search", "bool"),
     "FNMUSIC_LX_DIRECT_PLAY": ("lx_direct_play", "direct_bool"),
+    "FNMUSIC_DIRECT_ALLOW_HTTP": ("direct_allow_http", "direct_bool"),
     "FNMUSIC_ONLINE_SOURCES": ("online_sources", "str"),
     "LX_SOURCES": ("lx_sources", "lx_sources"),
     "LX_SOURCE_URL": ("lx_source_url", "str"),
@@ -731,6 +765,7 @@ _ENV_WATCH_KEYS: dict[str, tuple[str, str]] = {
     "FNMUSIC_SEARCH_DEEP_WAIT_S": ("search_deep_wait_s", "seconds"),
     "FNMUSIC_SEARCH_FIRST_SCREEN_S": ("search_first_screen_s", "seconds"),
     "FNMUSIC_WEB_SEARCH_RESULT_LIMIT": ("web_search_result_limit", "web_search_limit"),
+    "FNMUSIC_SEARCH_SHOW_SOURCE": ("search_show_source", "strict_bool_default_true"),
     "FNMUSIC_PLAY_QUALITY": ("play_quality", "play_quality"),
     "FNMUSIC_DOWNLOAD_QUALITY": ("download_quality", "download_quality"),
     "FNMUSIC_QUALITY_MODE": ("quality_mode", "quality_mode"),
@@ -742,12 +777,16 @@ _ENV_WATCH_KEYS: dict[str, tuple[str, str]] = {
     "FNMUSIC_TEE_SAVE_DIR_BY_USER": ("tee_save_dir_by_user", "str"),
     "FNMUSIC_DOWNLOAD_LAYOUT": ("download_layout", "download_layout"),
     "FNMUSIC_TEE_SAVE_MODE": ("tee_save_mode", "tee_save_mode"),
-    "FNMUSIC_TEE_CACHE_MAX": ("tee_cache_max", "tee_cache_max"),
+    "FNMUSIC_PLAYBACK_CACHE_SIZE_ENABLED": ("", "str"),
+    "FNMUSIC_PLAYBACK_CACHE_MAX_MB": ("", "str"),
+    "FNMUSIC_PLAYBACK_CACHE_AGE_ENABLED": ("", "str"),
+    "FNMUSIC_PLAYBACK_CACHE_MAX_AGE_DAYS": ("", "str"),
     # 歌曲缓存目录（WebUI「储存 → 目录设置」可改）：变更时把已落库歌曲的
     # .ref 去重标记迁到新目录，避免换目录后同一首歌重新出网、曲库重复
     "FNMUSIC_CACHE_DIR": ("cache_dir", "cache_dir"),
     "FNMUSIC_FAV_AUTO_BIND": ("fav_auto_bind", "bool"),
     "FNMUSIC_OFFICIAL_BIND_TIMEOUT_S": ("official_bind_timeout_s", "bind_timeout"),
+    "FNMUSIC_BIND_SCAN_FALLBACK": ("bind_scan_fallback", "bool"),
     "FNMUSIC_TEE_HANDOFF_MAX": ("tee_handoff_max", "tee_handoff_max"),
     "FNMUSIC_AUTO_COVER": ("auto_cover", "bool"),
     "FNMUSIC_LYRIC_AUTO_DL": ("lyric_auto_dl", "bool"),
@@ -774,9 +813,8 @@ _ENV_WATCH_KEYS: dict[str, tuple[str, str]] = {
     "FNMUSIC_TRANSCODE_ENABLED": ("transcode_enabled", "bool"),
     "FNMUSIC_TRANSCODE_BITRATE": ("transcode_bitrate", "str"),
     "FNMUSIC_TRANSCODE_HLS_TIME": ("transcode_hls_time", "seconds"),
-    "FNMUSIC_TRANSCODE_MAX_SESSIONS": ("transcode_max_sessions", "tee_cache_max"),
+    "FNMUSIC_TRANSCODE_MAX_SESSIONS": ("transcode_max_sessions", "session_limit"),
     "FNMUSIC_TRANSCODE_TTL_S": ("transcode_ttl_s", "ttl_seconds"),
-    "FNMUSIC_TRANSCODE_CACHE_MAX_MB": ("transcode_cache_max_mb", "mb_int"),
     "FNMUSIC_TRANSCODE_DL_BITRATE": ("transcode_dl_bitrate", "str"),
     "FNMUSIC_LLM_BASE_URL": ("llm_base_url", "llm_url"),
     "FNMUSIC_LLM_API_KEY": ("", "str"),
@@ -816,6 +854,8 @@ def _env_watch_parse(raw: str, kind: str):
     raw = str(raw or "").strip()
     if kind == "direct_bool":
         return raw.lower() in ("true", "1", "yes", "on")
+    if kind == "strict_bool_default_true":
+        return _parse_bool_default_true(raw)
     if kind in ("bool", "strict_bool"):
         if kind == "strict_bool" and raw.lower() not in ("true", "1", "yes", "false", "0", "no", ""):
             return None
@@ -839,7 +879,7 @@ def _env_watch_parse(raw: str, kind: str):
         return raw or os.path.join(dailyrec.home_dir(), "cache")
     if kind == "download_layout":
         return raw if raw in DOWNLOAD_LAYOUTS else None
-    if kind == "tee_cache_max":
+    if kind == "session_limit":
         try:
             return max(1, min(100, int(raw)))
         except (TypeError, ValueError):
@@ -1035,12 +1075,30 @@ def _apply_env_hot_reload(env_path: "str | None" = None) -> list[str]:
             # API keys and runtime budgets are not stored in CONF. They still
             # need to reach the reload handler, even in an otherwise unchanged save.
             changed.append(env_key)
+    try:
+        playback_policy = pbc_policy.parse_playback_cache_policy(kv)
+    except ValueError as exc:
+        # 手改 .env 产生非法策略时保留上一组有效设置；没有上一组时暂停自动回收。
+        playback_policy_error = str(exc)
+        if CONF.get("playback_cache_policy_error") != playback_policy_error:
+            CONF["playback_cache_policy_error"] = playback_policy_error
+            changed.append("playback_cache_policy_error")
+        logger.warning("Invalid playback cache policy in %s: %s", path, playback_policy_error)
+    else:
+        if CONF.get("playback_cache_policy") != playback_policy:
+            CONF["playback_cache_policy"] = playback_policy
+            changed.append("playback_cache_policy")
+        if CONF.get("playback_cache_policy_error"):
+            CONF["playback_cache_policy_error"] = ""
+            changed.append("playback_cache_policy_error")
     if "cache_dir" in changed:
         _migrate_media_refs(old_cache_dir or "", CONF["cache_dir"])
     if set(changed) & {"tee_save_mode", "cache_dir", "tee_save_dir", "tee_save_by_user", "tee_save_dir_by_user"}:
         # 落盘方式/目标目录/缓存目录任一变化，此前的 staged 判定全部作废，
         # 不清空的话旧判定会一直复用到重启
         _TEE_STAGED_CACHE.clear()
+    if set(changed) & {"playback_cache_policy", "cache_dir"}:
+        request_playback_cache_sweep()
     if set(changed) & {"scan_admin_username", "scan_admin_password", "scan_admin_device_id"}:
         _scan_admin_session.invalidate()
     if set(changed) & _DL_CONFIG_KEYS:
@@ -1054,8 +1112,9 @@ def _apply_env_hot_reload(env_path: "str | None" = None) -> list[str]:
         global _LX_RESOLVE_EPOCH
         _LX_RESOLVE_EPOCH += 1
         _LX_FRESH_COOLDOWN.clear()
+    # 「允许 HTTP」对三个音源同时生效：切换后旧直链绑定全部作废，重新起播按新策略执行
     for provider, conf_name in _DIRECT_PLAY_CONF_KEYS.items():
-        if conf_name in changed or set(changed) & (
+        if conf_name in changed or "direct_allow_http" in changed or set(changed) & (
                 _SOURCE_CONF_KEYS | {"quality_mode", "netease_quality", "lx_quality", "play_quality", "netease_playlist_resident"}):
             _DIRECT_PLAY_GENERATIONS[provider] += 1
             _DIRECT_TARGET_BINDINGS.invalidate_source(provider, _DIRECT_PLAY_GENERATIONS[provider])
@@ -1137,6 +1196,35 @@ _DIRECT_PLAY_CONF_KEYS = {
 _DIRECT_PLAY_GENERATIONS = {provider: 0 for provider in _DIRECT_PLAY_CONF_KEYS}
 _DIRECT_TARGET_BINDINGS = DirectTargetBindings()
 _DIRECT_FILE_BINDINGS = FileTargetBindings()
+# 「允许 HTTP」关闭时被改走 NAS 中转的登记：键为凭据作用域摘要与歌曲 GUID，
+# 值为主机单调时钟下的过期时间。只存摘要与 GUID，不保存直链地址。
+# 直连开关仍开启时，登记命中的非零 Range 请求按「直连关闭」处理。
+_DIRECT_POLICY_RELAY_TTL_S = 3600.0
+_DIRECT_POLICY_RELAY_MAX = 512
+_DIRECT_POLICY_RELAY: OrderedDict[str, float] = OrderedDict()
+
+
+def _remember_direct_policy_relay(scope: str, guid: str) -> None:
+    """登记一次策略改道并刷新有效期；超出上限时淘汰最旧的条目。"""
+    key = f"{scope}\0{guid}"
+    _DIRECT_POLICY_RELAY.pop(key, None)
+    _DIRECT_POLICY_RELAY[key] = time.monotonic() + _DIRECT_POLICY_RELAY_TTL_S
+    while len(_DIRECT_POLICY_RELAY) > _DIRECT_POLICY_RELAY_MAX:
+        _DIRECT_POLICY_RELAY.popitem(last=False)
+
+
+def _direct_policy_relayed(scope: str, guid: str) -> bool:
+    """判断该客户端作用域下的这首歌是否处于策略改道状态；命中即续期，过期即清除。"""
+    key = f"{scope}\0{guid}"
+    deadline = _DIRECT_POLICY_RELAY.get(key)
+    if deadline is None:
+        return False
+    if deadline <= time.monotonic():
+        _DIRECT_POLICY_RELAY.pop(key, None)
+        return False
+    _remember_direct_policy_relay(scope, guid)
+    return True
+
 _LIKED_TASKS: dict[str, asyncio.Task] = {}
 _LIKED_WAKEUP: asyncio.Event | None = None
 _LIKED_BUILD_LOCK: asyncio.Lock | None = None
@@ -1216,11 +1304,15 @@ async def _run_liked_build(
                 online_favorites=load_online_favorites,
             )
             if _liked_generation_current(epoch, fingerprint) and not bundle.get("tracks"):
+                logger.info("[llm] liked_build_empty user=%s", user_guid)
                 localrec.record_llm_failure(user_guid, time.time(), fingerprint)
     except asyncio.CancelledError:
         raise
     except Exception as error:
-        logger.warning("LLM liked build failed for %s: %s", user_guid, error)
+        logger.warning(
+            "[llm] liked_build_failed user=%s exc=%s detail=%s",
+            user_guid, type(error).__name__, redact(str(error)),
+        )
         if _liked_generation_current(epoch, fingerprint):
             localrec.record_llm_failure(user_guid, time.time(), fingerprint)
     finally:
@@ -1348,7 +1440,31 @@ def _refresh_recommend_config(changed: list[str] | set[str]) -> None:
             task.cancel()
         removed = localrec.invalidate_llm_bundles()
         logger.info("大模型猜你喜欢配置/音源变化：已失效缓存 %d 个", removed)
-    if liked_changed or "liked_refresh_hours" in changes:
+    budget_or_timeout_changed = bool({"FNMUSIC_LLM_TIMEOUT_S", "FNMUSIC_LLM_MAX_TOKENS"} & changes)
+    cleared_liked_failures = 0
+    if budget_or_timeout_changed:
+        for cooldown_key in [k for k in list(_EMPTY_BUILD_COOLDOWN) if str(k).rsplit(":", 2)[-2] == "daily"]:
+            _EMPTY_BUILD_COOLDOWN.pop(cooldown_key, None)
+        cleared_liked_failures = localrec.clear_llm_failure_state()
+    llm_keys_changed = sorted(
+        k for k in changes
+        if k.startswith(("llm_", "FNMUSIC_LLM_", "liked_"))
+    )
+    if llm_keys_changed:
+        logger.info(
+            "[llm] config_reloaded changed=%s enabled=%s daily=%s liked=%s protocol=%s model=%s timeout_s=%g max_tokens=%d daily_limit=%d cleared_liked_cooldown=%d",
+            ",".join(llm_keys_changed),
+            dailyrec.llm_enabled(),
+            dailyrec.llm_daily_enabled(),
+            dailyrec.llm_liked_enabled(),
+            dailyrec.llm_protocol(),
+            dailyrec.llm_model(),
+            dailyrec.llm_timeout_s(),
+            dailyrec.llm_max_tokens(),
+            dailyrec.llm_daily_token_limit(),
+            cleared_liked_failures,
+        )
+    if liked_changed or "liked_refresh_hours" in changes or cleared_liked_failures > 0:
         # An interval-only save keeps the batch and its first-fetch timestamp;
         # the scheduler simply reevaluates the new deadline.
         _wake_liked_scheduler()
@@ -5217,9 +5333,10 @@ def merge_online_tracks(
 
     page_online = filtered_online
 
+    show_source = bool(CONF.get("search_show_source", True))
     for it in page_online:
-        # 搜索结果在线条目带来源标记；merge_online_tracks 仅被 search_track 调用
-        target_list.append(build_online_track(it, mark_source=True))
+        # 搜索结果在线条目按配置决定是否加来源标记；merge_online_tracks 仅被 search_track 调用
+        target_list.append(build_online_track(it, mark_source=show_source))
 
     parts = CONF["search_list_path"].split(".")
     parent = upstream_json
@@ -5959,6 +6076,74 @@ _maintenance_task: asyncio.Task | None = None
 _organize_jobs: dict[str, dict] = {}
 _organize_task: asyncio.Task | None = None
 _last_organize_job: dict | None = None
+_playback_cache_jobs: dict[str, dict] = {}
+_playback_cache_manual_task: asyncio.Task | None = None
+_playback_cache_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
+    weakref.WeakKeyDictionary()
+)
+_playback_cache_wakeup_lock = threading.Lock()
+_playback_cache_wakeup_loop: asyncio.AbstractEventLoop | None = None
+_playback_cache_wakeup_event: asyncio.Event | None = None
+
+
+def _playback_cache_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _playback_cache_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _playback_cache_locks[loop] = lock
+    return lock
+
+
+def _register_playback_cache_scheduler() -> asyncio.Event:
+    """登记清理循环的事件，供工作线程安全唤醒。"""
+    global _playback_cache_wakeup_loop, _playback_cache_wakeup_event
+    loop = asyncio.get_running_loop()
+    event = asyncio.Event()
+    with _playback_cache_wakeup_lock:
+        _playback_cache_wakeup_loop = loop
+        _playback_cache_wakeup_event = event
+    return event
+
+
+def _unregister_playback_cache_scheduler(event: asyncio.Event) -> None:
+    global _playback_cache_wakeup_loop, _playback_cache_wakeup_event
+    with _playback_cache_wakeup_lock:
+        if _playback_cache_wakeup_event is event:
+            _playback_cache_wakeup_loop = None
+            _playback_cache_wakeup_event = None
+
+
+def request_playback_cache_sweep() -> None:
+    """合并触发一次自动清理；允许从工作线程调用。"""
+    with _playback_cache_wakeup_lock:
+        loop = _playback_cache_wakeup_loop
+        event = _playback_cache_wakeup_event
+    if loop is None or event is None:
+        return
+    try:
+        if asyncio.get_running_loop() is loop:
+            event.set()
+            return
+    except RuntimeError:
+        pass
+    try:
+        loop.call_soon_threadsafe(event.set)
+    except RuntimeError:
+        pass
+
+
+def _publish_hls_to_playback_cache(directory: str, guid: str) -> None:
+    """完整 HLS 会话发布到统一回收器；失败不影响播放。"""
+    try:
+        pbc.publish_hls(CONF["cache_dir"], directory)
+    except Exception:  # noqa: BLE001
+        logger.warning("playback cache publish failed for hls %s", guid, exc_info=True)
+    request_playback_cache_sweep()
+
+
+tc.set_completion_hook(_publish_hls_to_playback_cache)
+pbc.set_release_hook(request_playback_cache_sweep)
 
 
 def list_music_users(db_path: str = "") -> list[dict]:
@@ -6039,6 +6224,56 @@ def migrate_public_playlist_users(users: list[dict] | None = None) -> None:
 
 # 最近一次启动时的用户目录改名结果，供管理页展示；每次启动覆盖。
 _USER_DIR_MIGRATION: dict = {}
+_USER_DIR_MIGRATION_LOCK = threading.Lock()
+# 仅保护正在等待官方曲库确认改名的单个用户目录，不阻塞主事件循环与其它用户
+_MIGRATING_USER_EVENTS: dict[str, threading.Event] = {}
+
+
+@contextmanager
+def _hold_migrating_user(user_guid: str):
+    """在单用户改名与等待官方曲库跟随期间占位，防止同一用户并发落盘写入冲突。"""
+    event = threading.Event()
+    with _USER_DIR_MIGRATION_LOCK:
+        _MIGRATING_USER_EVENTS[user_guid] = event
+    try:
+        yield
+    finally:
+        with _USER_DIR_MIGRATION_LOCK:
+            if _MIGRATING_USER_EVENTS.get(user_guid) is event:
+                _MIGRATING_USER_EVENTS.pop(user_guid, None)
+        event.set()
+
+
+def _wait_migrating_user(user_guid: str) -> None:
+    """供工作线程等待正在改名确认中的目标用户完成（绝不在异步事件循环直接调用）。"""
+    if not user_guid or user_guid == "shared":
+        return
+    while True:
+        with _USER_DIR_MIGRATION_LOCK:
+            event = _MIGRATING_USER_EVENTS.get(user_guid)
+        if event is None:
+            return
+        event.wait()
+
+
+def _is_user_migrating(user_guid: str) -> bool:
+    """非阻塞检查该用户是否正处于目录改名与官方曲库确认窗口。"""
+    if not user_guid or user_guid == "shared":
+        return False
+    with _USER_DIR_MIGRATION_LOCK:
+        return user_guid in _MIGRATING_USER_EVENTS
+
+
+@contextmanager
+def _library_write_for_user(user_guid: str):
+    while True:
+        _wait_migrating_user(user_guid)
+        with _LIBRARY_FILE_LOCK:
+            # 等待文件锁期间可能刚开始迁移；不能持着文件锁等待确认或回退。
+            if _is_user_migrating(user_guid):
+                continue
+            yield
+            return
 
 
 def _user_dir_migration_log_path() -> str:
@@ -6067,6 +6302,7 @@ def _save_user_dir_migration(result: dict) -> None:
         "records": records,
         "conflicts": [{"at": now, "path": item} for item in result.get("conflicts") or []],
         "deferred": [{"at": now, "path": item} for item in result.get("deferred") or []],
+        "skipped_remote": [{"at": now, "path": item} for item in result.get("skipped_remote") or []],
         "rewritten_refs": int(result.get("rewritten_refs") or 0),
         "updated_at": now,
     }
@@ -6138,14 +6374,17 @@ class _OfficialLibraryBindings:
     宁可不改名。
     """
 
-    def __init__(self, *, wait_s: float = 20.0) -> None:
+    def __init__(self, *, wait_s: float = 20.0, stop_event: threading.Event | None = None) -> None:
         self._wait_s = max(float(wait_s), 0.0)
+        self._stop_event = stop_event
         self._following = True  # 本次启动里官方库是否一直跟随改名
         self._snapshot: tuple[str, set[tuple[str, int, int | None]]] | None = None
 
     def can_rename(self, old_path: str) -> bool:
         """官方曲库没有这个目录的登记时随时可改；有登记时要求飞牛音乐正在运行且仍在跟随。"""
         self._snapshot = None
+        if self._stop_event is not None and self._stop_event.is_set():
+            return False
         try:
             old, _ = _official_audio_bindings(os.path.basename(old_path))
         except Exception:
@@ -6156,7 +6395,7 @@ class _OfficialLibraryBindings:
         return True
 
     def followed(self, old_path: str, new_path: str) -> bool:
-        """等待官方库把登记从旧目录换到新目录，返回是否换完。"""
+        """等待官方库把登记从旧目录换到新目录，返回是否换完；支持停服信号立即唤醒。"""
         old_name = os.path.basename(old_path)
         new_name = os.path.basename(new_path)
         snapshot, self._snapshot = self._snapshot, None
@@ -6167,6 +6406,9 @@ class _OfficialLibraryBindings:
             return True
         deadline = time.monotonic() + self._wait_s
         while True:
+            if self._stop_event is not None and self._stop_event.is_set():
+                self._following = False
+                return False
             try:
                 remaining, moved = _official_audio_bindings(old_name, new_name)
             except Exception:
@@ -6178,48 +6420,91 @@ class _OfficialLibraryBindings:
             if time.monotonic() >= deadline:
                 self._following = False
                 return False
-            time.sleep(0.5)
+            if self._stop_event is not None:
+                if self._stop_event.wait(0.5):
+                    self._following = False
+                    return False
+            else:
+                time.sleep(0.5)
 
 
-def _run_user_dir_migration(users: list[dict]) -> dict:
-    """在线程里执行的改名主体：与热重载共用文件锁，避免同时改写引用文件。"""
-    with _LIBRARY_FILE_LOCK:
-        explicit = str(CONF.get("tee_save_dir") or "").strip()
-        global_root = explicit or detect_library_dir()
-        result = migrate_user_dirs(global_root, CONF["cache_dir"], users,
-                                   official=_OfficialLibraryBindings())
+def _run_user_dir_migration(
+    users: list[dict],
+    *,
+    stop_event: threading.Event | None = None,
+    official=None,
+) -> dict:
+    """在后台线程里执行的改名主体：仅在原子改名与引用更新阶段持文件锁，避免长时间阻塞业务。"""
+    explicit = str(CONF.get("tee_save_dir") or "").strip()
+    global_root = explicit or detect_library_dir()
+    try:
+        custom_map = parse_user_map(CONF.get("tee_save_dir_by_user"), kind="下载目录映射")
+    except ValueError:
+        custom_map = {}
+    if official is None:
+        official = _OfficialLibraryBindings(stop_event=stop_event) if stop_event is not None else _OfficialLibraryBindings()
+    result = migrate_user_dirs(
+        global_root,
+        CONF["cache_dir"],
+        users,
+        official=official,
+        custom_user_guids=set(custom_map),
+        is_remote=lambda path: _is_remote_mount(path)[0],
+        file_lock=_LIBRARY_FILE_LOCK,
+        pending_user=_hold_migrating_user,
+    )
     _save_user_dir_migration(result)
     return result
 
 
-async def _migrate_user_dirs_on_startup(users: list[dict]) -> None:
-    """启动时把旧的自动用户目录改名为「用户名.归属码」，并同步歌曲引用。
+async def _migrate_user_dirs_on_startup(
+    users: list[dict],
+    *,
+    stop_event: threading.Event | None = None,
+) -> None:
+    """启动就绪后在后台把旧自动用户目录改名为「用户名.归属码」，并同步歌曲引用。
 
-    只在启动阶段、服务开始处理请求之前执行一次，改名不会与下载写入并发。
-    官方库读不到（users 为空）时无事可做。旧目录的歌在飞牛音乐里有登记时，
-    由 _OfficialLibraryBindings 保证官方库跟着更新路径；没跟上的目录改回原名，
-    留到下次启动再试。
+    不阻塞 uvicorn 绑定套接字与健康检查；跳过网络挂载及已配置自定义目录的用户。
+    本地目录的歌在飞牛音乐里有登记时，由 _OfficialLibraryBindings 在锁外轮询确认
+    官方库已换到新路径；同一时间只通过单用户门控保护当前改名用户，没跟上则改回原名。
     """
     global _USER_DIR_MIGRATION
     if not users:
+        _USER_DIR_MIGRATION = {}
         return
+    _USER_DIR_MIGRATION = {
+        "running": True, "at": time.time(),
+        "migrated": [], "conflicts": [], "deferred": [], "skipped_remote": [],
+        "rewritten_refs": 0, "scan_requested": False,
+    }
     try:
-        result = await asyncio.to_thread(_run_user_dir_migration, users)
+        result = await asyncio.to_thread(_run_user_dir_migration, users, stop_event=stop_event)
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:  # 改名是启动的附属步骤，任何失败都不能挡住服务启动
+        _USER_DIR_MIGRATION = {}
         logger.warning("用户目录改名未完成，保留原目录: %s", type(exc).__name__)
         return
     migrated = list(result.get("migrated") or [])
     conflicts = list(result.get("conflicts") or [])
     deferred = list(result.get("deferred") or [])
+    skipped_remote = list(result.get("skipped_remote") or [])
     rewritten = int(result.get("rewritten_refs") or 0)
-    _USER_DIR_MIGRATION = {"at": time.time(), "migrated": migrated, "conflicts": conflicts,
-                           "deferred": deferred, "rewritten_refs": rewritten, "scan_requested": False}
+    _USER_DIR_MIGRATION = {
+        "running": False, "at": time.time(),
+        "migrated": migrated, "conflicts": conflicts, "deferred": deferred,
+        "skipped_remote": skipped_remote, "rewritten_refs": rewritten, "scan_requested": False,
+    }
     if migrated:
         logger.info("用户目录已改为「用户名.标识」命名: %d 个，更新歌曲引用 %d 条", len(migrated), rewritten)
+    if skipped_remote:
+        logger.info("下载目录位于网络挂载，已跳过 %d 个用户目录自动改名（原有目录可照常使用）", len(skipped_remote))
     if deferred:
         logger.info("有 %d 个用户目录本次未改名（飞牛音乐未运行或曲库未能确认），下次启动再试", len(deferred))
     if conflicts:
         logger.warning("有 %d 个用户目录未能自动改名，文件原样保留，请在管理页查看", len(conflicts))
+    if stop_event is not None and stop_event.is_set():
+        return
     try:
         _request_scan_for_migrated_users(migrated)
     except Exception as exc:  # 扫描只是通知官方，失败不影响已完成的改名
@@ -6399,11 +6684,32 @@ async def _maintenance_scan_admin_test() -> tuple[int, dict]:
         await _scan_admin_session.verify(CONF)
         return 200, {"ok": True, "tested_at": time.time()}
     except ScanAuthError as exc:
-        return 200, {"ok": False, "error": f"管理员扫描登录失败：{exc.code}",
+        # issue #180：带上官方拒绝的 HTTP 状态或业务码，便于区分密码错误与接口异常
+        return 200, {"ok": False, "error": f"管理员扫描登录失败：{exc.describe()}",
                      "stage": exc.code, "tested_at": time.time()}
     except Exception:
         return 200, {"ok": False, "error": "管理员扫描登录失败：service_unavailable",
                      "stage": "service_unavailable", "tested_at": time.time()}
+
+
+async def _maintenance_llm_test() -> tuple[int, dict]:
+    """同步刷新一次 .env 最新配置后，使用已保存参数执行端到端大模型测试。"""
+    env_path = _env_watch_path()
+    if env_path and await asyncio.to_thread(os.path.isfile, env_path):
+        # 热重载会取消/刷新 asyncio 任务，仍在事件循环执行；只异步等待文件锁，
+        # 不让整理曲库或下载落盘持锁时卡住其它请求。
+        while not _LIBRARY_FILE_LOCK.acquire(blocking=False):
+            await asyncio.sleep(0.05)
+        try:
+            try:
+                changes = apply_env_hot_reload(env_path)
+            finally:
+                _LIBRARY_FILE_LOCK.release()
+            _refresh_recommend_config(changes)
+        except Exception as exc:
+            logger.warning("[llm] manual_test_reload_failed: %s", type(exc).__name__)
+    result = await dailyrec.test_llm_config(get_llm_client(app))
+    return 200, result
 
 
 async def _maintenance_scan_user(user_guid: str) -> tuple[int, dict]:
@@ -6435,11 +6741,134 @@ async def _maintenance_scan_user(user_guid: str) -> tuple[int, dict]:
                  "outcome": outcome, "tested_at": time.time()}
 
 
+def _playback_cache_protected(candidate) -> bool:
+    """完整 HLS 正在生成、租约播放或发送分片时不可回收。"""
+    if candidate.kind != pbc.HLS:
+        return False
+    directory = os.path.abspath(candidate.path)
+    if tc.playback_in_use(directory):
+        return True
+    return any(os.path.abspath(session.directory) == directory
+               for session in tc._SESSIONS.values())
+
+
+def _official_library_paths() -> set[str]:
+    """只读快照官方曲库音频路径，用于确认旧试听缓存未被曲库引用。"""
+    try:
+        from . import maintenance
+    except ImportError:
+        import maintenance
+    paths, _token = maintenance._db_paths(sys.modules[__name__])
+    return paths
+
+
+async def _run_playback_cache_cleanup(*, manual: bool, job: dict | None = None) -> None:
+    async with _playback_cache_lock():
+        policy = CONF.get("playback_cache_policy")
+        if not manual and policy is None:
+            if job is not None:
+                job.update(status="done", phase="自动清理已暂停")
+            return
+        root = CONF.get("cache_dir") or ""
+        root_abs = os.path.abspath(root)
+        forbidden = [detect_library_dir(), str(CONF.get("tee_save_dir") or "").strip()]
+        forbidden.extend(parse_user_map(CONF.get("tee_save_dir_by_user"), kind="下载目录映射").values())
+        if job is not None:
+            job.update(phase="扫描试听与转码缓存")
+        result = await pbc.sweep(
+            root,
+            policy,
+            manual=manual,
+            forbidden_roots=forbidden,
+            official_paths_provider=_official_library_paths,
+            protected=_playback_cache_protected,
+            library_lock=_LIBRARY_FILE_LOCK,
+            should_continue=lambda: os.path.abspath(CONF.get("cache_dir") or "") == root_abs,
+        )
+        if job is not None:
+            job.update(
+                status="done",
+                phase="清理完成",
+                removed_entries=result.removed_entries,
+                reclaimed_bytes=result.reclaimed_bytes,
+                skipped_in_use=result.skipped_in_use,
+                skipped_unsafe=result.skipped_unsafe,
+                error_count=result.error_count,
+                details=result.details,
+            )
+        logger.info(
+            "playback cache cleanup manual=%s removed=%d bytes=%d in_use=%d unsafe=%d errors=%d",
+            manual, result.removed_entries, result.reclaimed_bytes,
+            result.skipped_in_use, result.skipped_unsafe, result.error_count,
+        )
+
+
+async def _playback_cache_auto_loop() -> None:
+    wakeup = _register_playback_cache_scheduler()
+    try:
+        while True:
+            wakeup.clear()
+            try:
+                await _run_playback_cache_cleanup(manual=False)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                logger.warning("playback cache auto cleanup failed", exc_info=True)
+            try:
+                await asyncio.wait_for(wakeup.wait(), timeout=60.0)
+            except asyncio.TimeoutError:
+                pass
+    finally:
+        _unregister_playback_cache_scheduler(wakeup)
+
+
+async def _start_playback_cache_manual_clear() -> tuple[int, dict]:
+    global _playback_cache_manual_task
+    if _maintenance_task is not None and not _maintenance_task.done():
+        return 409, {"ok": False, "error": "垃圾清理任务进行中，请稍后再试"}
+    if _organize_task is not None and not _organize_task.done():
+        return 409, {"ok": False, "error": "整理任务进行中，请稍后再试"}
+    if _playback_cache_manual_task is not None and not _playback_cache_manual_task.done():
+        running = next((job for job in _playback_cache_jobs.values()
+                        if job.get("status") == "running"), None)
+        if running:
+            return 202, {"ok": True, "job": dict(running), "reused": True}
+    job = {
+        "id": uuid4().hex, "status": "running", "phase": "准备清理",
+        "removed_entries": 0, "reclaimed_bytes": 0, "skipped_in_use": 0,
+        "skipped_unsafe": 0, "error_count": 0, "details": [],
+        "started_at": time.time(),
+    }
+    while len(_playback_cache_jobs) >= 10:
+        _playback_cache_jobs.pop(next(iter(_playback_cache_jobs)))
+    _playback_cache_jobs[job["id"]] = job
+
+    async def run_manual():
+        try:
+            await _run_playback_cache_cleanup(manual=True, job=job)
+        except asyncio.CancelledError:
+            job.update(status="failed", phase="服务停止，清理已中断")
+            raise
+        except Exception as exc:  # noqa: BLE001
+            job["error_count"] += 1
+            job.update(status="failed", phase="清理失败")
+        finally:
+            job["finished_at"] = time.time()
+
+    _playback_cache_manual_task = asyncio.create_task(run_manual(), name=job["id"])
+    return 202, {"ok": True, "job": dict(job)}
+
+
 async def _maintenance_request(method: str, path: str, body: dict) -> tuple[int, dict]:
     global _maintenance_task, _organize_task, _last_organize_job
     if method == "GET":
         if path == "/api/diagnostics/status":
             return 200, await _proxy_diagnostic_status()
+        if path.startswith("/api/maintenance/playback-cache/clear/"):
+            job = _playback_cache_jobs.get(path.rsplit("/", 1)[-1])
+            if not job:
+                return 404, {"ok": False, "error": "任务不存在或服务已重启，请重新执行清理"}
+            return 200, {"ok": True, "job": dict(job)}
         if path == "/api/maintenance/music-users":
             try:
                 users = await asyncio.to_thread(list_music_users)
@@ -6491,12 +6920,16 @@ async def _maintenance_request(method: str, path: str, body: dict) -> tuple[int,
         return 200, {"ok": True, "path": target, "exists": exists, "writable": writable}
     if path == "/api/maintenance/scan-admin-test":
         return await _maintenance_scan_admin_test()
+    if path == "/api/maintenance/llm-test":
+        return await _maintenance_llm_test()
     if path == "/api/maintenance/scan-user":
         user_guid = str((body or {}).get("user_guid") or "").strip()
         return await _maintenance_scan_user(user_guid)
     if path == "/api/maintenance/cleanup":
         if body != {"confirm_beta": True}:
             return 400, {"ok": False, "error": "必须明确确认 Beta 风险"}
+        if _playback_cache_manual_task is not None and not _playback_cache_manual_task.done():
+            return 409, {"ok": False, "error": "试听与转码缓存清理进行中，请稍后再试"}
         if _maintenance_task is not None and not _maintenance_task.done():
             job = next(j for j in _maintenance_jobs.values() if j["status"] == "running")
             return 200, {"ok": True, "job": dict(job)}
@@ -6524,6 +6957,11 @@ async def _maintenance_request(method: str, path: str, body: dict) -> tuple[int,
         _maintenance_task = asyncio.create_task(run_cleanup_task())
         return 200, {"ok": True, "job": dict(job)}
 
+    if path == "/api/maintenance/playback-cache/clear":
+        if body != {"confirm": True} or type(body.get("confirm")) is not bool:
+            return 400, {"ok": False, "error": "必须明确确认清理试听与转码缓存"}
+        return await _start_playback_cache_manual_clear()
+
     if path != "/api/maintenance/organize":
         return 400, {"ok": False, "error": "不支持的维护请求"}
     organize_keys = {"confirm_beta", "root", "layout"}
@@ -6537,8 +6975,11 @@ async def _maintenance_request(method: str, path: str, body: dict) -> tuple[int,
             or len(user_guid.strip()) > 256
             or any(ord(char) < 32 or ord(char) == 127 for char in user_guid)):
         return 400, {"ok": False, "error": "整理用户无效"}
+    normalized_user = user_guid.strip() if isinstance(user_guid, str) else ""
+    if CONF.get("tee_save_by_user") and _is_user_migrating(normalized_user):
+        return 409, {"ok": False, "error": "该用户目录正在迁移确认中，请稍后再整理"}
     try:
-        root, layout = _organize_target(user_guid.strip() if isinstance(user_guid, str) else "")
+        root, layout = _organize_target(normalized_user)
     except ValueError as exc:
         return 400, {"ok": False, "error": str(exc)}
     if body["root"] != root or body["layout"] != layout:
@@ -6583,7 +7024,7 @@ async def _maintenance_request(method: str, path: str, body: dict) -> tuple[int,
 
 @asynccontextmanager
 async def lifespan(fastapi_app: FastAPI):
-    global _LX_SCRIPT_MAP_TASK, _LIKED_EPOCH, _LIKED_BUILD_LOCK
+    global _LX_SCRIPT_MAP_TASK, _LIKED_EPOCH, _LIKED_BUILD_LOCK, _USER_DIR_MIGRATION
     maintenance_startup = _MAINTENANCE_STARTUP
     # 安装/升级期间 venv 里包目录可能被原子替换；Python 3.11 的 FileFinder 仅按秒级
     # mtime 判断目录缓存是否过期，替换发生在同一秒内会保留缺子包的旧清单（症状：
@@ -6620,6 +7061,15 @@ async def lifespan(fastapi_app: FastAPI):
     log_task = None
     env_task = None
     liked_task = None
+    migration_task = None
+    migration_stop = threading.Event()
+    startup_stopping = asyncio.Event()
+    listener_ready = asyncio.Event()
+    takeover_managed = os.environ.get("FNMUSIC_TAKEOVER_MANAGED") == "1"
+    fastapi_app.state.takeover_listener_ready = listener_ready
+    if not takeover_managed:
+        listener_ready.set()
+    playback_cache_task = None
     created_upstream = False
     created_musicdl = False
     created_musicbox = False
@@ -6669,6 +7119,37 @@ async def lifespan(fastapi_app: FastAPI):
         created_llm = True
 
     maintenance_server = None
+    async def after_listen(action, *args):
+        # 读官方库会临时改变进程有效身份，不能与 Uvicorn 创建和设置监听套接字并发。
+        await listener_ready.wait()
+        if not startup_stopping.is_set():
+            await action(*args)
+
+    def start_background(action, *args):
+        if takeover_managed:
+            return asyncio.create_task(after_listen(action, *args))
+        return asyncio.create_task(action(*args))
+
+    async def migrate_after_takeover(users):
+        if takeover_managed and users:
+            # 首次探活时官方套接字可能还未移动到上游位置，等待接管发布后再判断曲库能否跟随。
+            deadline = time.monotonic() + 45
+            while not migration_stop.is_set() and time.monotonic() < deadline:
+                if await asyncio.to_thread(_official_music_reachable):
+                    break
+                try:
+                    await asyncio.wait_for(startup_stopping.wait(), timeout=0.2)
+                except asyncio.TimeoutError:
+                    pass
+        if not migration_stop.is_set():
+            await _migrate_user_dirs_on_startup(users, stop_event=migration_stop)
+
+    async def maintenance_after_listen(method, path, body):
+        await listener_ready.wait()
+        if startup_stopping.is_set():
+            return 503, {"ok": False, "error": "服务正在停止"}
+        return await _maintenance_request(method, path, body)
+
     if background_jobs_enabled:
         try:
             from . import maintenance_socket
@@ -6676,7 +7157,7 @@ async def lifespan(fastapi_app: FastAPI):
             import maintenance_socket
         try:
             maintenance_server = await maintenance_socket.start(
-                asyncio.get_running_loop(), _maintenance_request)
+                asyncio.get_running_loop(), maintenance_after_listen)
         except OSError as exc:
             logger.warning("Maintenance socket unavailable: %s", exc)
 
@@ -6691,15 +7172,22 @@ async def lifespan(fastapi_app: FastAPI):
 
     # 后台任务在降权之后创建，避免首个 await 期间以 root 写用户目录。
     if background_jobs_enabled:
-        # 目录名表在降权后读取：读库会临时提权，写下载目录仍用运行身份；此时尚无请求
+        # 目录名表在降权后同步读取（毫秒级只读库），确保首笔保存即掌握期望目录名
         users = await _load_user_dir_names_on_startup()
-        # 旧目录改名同样放在服务开始处理请求之前，不会与下载写入并发
-        await _migrate_user_dirs_on_startup(users)
-        sweeper_task = asyncio.create_task(_lyric_orphan_sweeper())
-        log_task = asyncio.create_task(_log_retention_loop())
+        # 目录迁移移到后台任务，避免网络挂载改名或官方库等待阻塞 uvicorn 就绪检查
+        if users:
+            _USER_DIR_MIGRATION = {
+                "running": True, "at": time.time(),
+                "migrated": [], "conflicts": [], "deferred": [], "skipped_remote": [],
+                "rewritten_refs": 0, "scan_requested": False,
+            }
+        migration_task = start_background(migrate_after_takeover, users)
+        sweeper_task = start_background(_lyric_orphan_sweeper)
+        log_task = start_background(_log_retention_loop)
         if CONF.get("env_watch", True):
-            env_task = asyncio.create_task(_env_watch_loop())
-        liked_task = asyncio.create_task(_liked_scheduler_loop(fastapi_app))
+            env_task = start_background(_env_watch_loop)
+        liked_task = start_background(_liked_scheduler_loop, fastapi_app)
+        playback_cache_task = start_background(_playback_cache_auto_loop)
 
     # 预热 平台→激活脚本名 映射：首次搜索的标记渲染是同步读缓存，映射刷新又是
     # 搜索触发的后台任务，冷启动时来不及完成，第一屏会全部退回 [lx-平台]。
@@ -6713,6 +7201,12 @@ async def lifespan(fastapi_app: FastAPI):
     try:
         yield
     finally:
+        # 在恢复 root 之前唤醒并等待后台迁移线程优雅结束，保证必要回退在运行身份下完成
+        migration_stop.set()
+        startup_stopping.set()
+        listener_ready.set()
+        if migration_task is not None and not migration_task.done():
+            await asyncio.gather(migration_task, return_exceptions=True)
         if hasattr(os, "seteuid") and os.geteuid() != 0:
             try:
                 os.setegid(0)
@@ -6757,6 +7251,12 @@ async def lifespan(fastapi_app: FastAPI):
         if sweeper_task:
             sweeper_task.cancel()
             await asyncio.gather(sweeper_task, return_exceptions=True)
+        if playback_cache_task:
+            playback_cache_task.cancel()
+            await asyncio.gather(playback_cache_task, return_exceptions=True)
+        if _playback_cache_manual_task is not None and not _playback_cache_manual_task.done():
+            _playback_cache_manual_task.cancel()
+            await asyncio.gather(_playback_cache_manual_task, return_exceptions=True)
         if env_task:
             env_task.cancel()
             await asyncio.gather(env_task, return_exceptions=True)
@@ -6894,7 +7394,10 @@ async def log_client_requests(request: Request, call_next):
 
 
 @app.get("/_ext/livez")
-async def ext_livez():
+async def ext_livez(request: Request):
+    ready = getattr(request.app.state, "takeover_listener_ready", None)
+    if ready is not None:
+        ready.set()
     result = {"ok": True, "service": "fnmusic-ext", "pid": os.getpid()}
     if _MAINTENANCE_STARTUP:
         result["maintenance_startup"] = True
@@ -7977,7 +8480,7 @@ def _install_library_audio(part: str, guid: str, ext: str, title: str, artist: s
     """
     if user_guid and not CONF.get("tee_save_by_user"):
         user_guid = ""
-    with _LIBRARY_FILE_LOCK:
+    with _library_write_for_user(user_guid):
         root = tee_save_dir(user_guid=user_guid) if user_guid else tee_save_dir()
         dest = library_media_path(guid, title, ext, artist=artist, album=album,
                                   directory=root, user_guid=user_guid)
@@ -8044,16 +8547,22 @@ def _tee_finalize(part: str, guid: str, ext: str, info: dict | None, tee_enabled
             # 扫描后 App 显示为未知歌手/未知曲目），暂以滚动缓存形态落 cache；
             # 重播时元数据可补齐则由 _promote_deferred_cache 转正进曲库。
             # find_cache_file 精确名可命中，缓存秒开不受影响。
-            dest = os.path.join(CONF["cache_dir"], f"{cache_safe_guid(guid)}.{ext}")
-            try:
-                os.makedirs(CONF["cache_dir"], exist_ok=True)
-                os.replace(part, dest)
-            except OSError:
-                tmp = f"{dest}.{uuid4().hex[:8]}.part"
-                shutil.copyfile(part, tmp)
-                os.replace(tmp, dest)
-                _remove_quiet(part)
-            remember_media_path(guid, dest)
+            # 回收器也持此锁：文件发布与 .ref 写入之间不能留下可回收窗口。
+            with _LIBRARY_FILE_LOCK:
+                cache_root = CONF["cache_dir"]
+                dest = os.path.join(cache_root, f"{cache_safe_guid(guid)}.{ext}")
+                try:
+                    os.makedirs(cache_root, exist_ok=True)
+                    os.replace(part, dest)
+                except OSError:
+                    tmp = f"{dest}.{uuid4().hex[:8]}.part"
+                    try:
+                        shutil.copyfile(part, tmp)
+                        os.replace(tmp, dest)
+                    finally:
+                        _remove_quiet(tmp)
+                    _remove_quiet(part)
+                remember_media_path(guid, dest)
             fn_diag(logger, "tee_saved", guid=guid, title=title or "?", artist=artist or "?",
                     ext=ext or "?", tee=True, deferred=1)
             logger.warning(
@@ -8084,8 +8593,13 @@ def _tee_finalize(part: str, guid: str, ext: str, info: dict | None, tee_enabled
             return None
     else:
         # 边听边存关闭：只写滚动缓存（cache_safe_guid 命名，find_cache_file 精确名可命中）
-        dest = os.path.join(CONF["cache_dir"], f"{cache_safe_guid(guid)}.{ext}")
-        os.replace(part, dest)
+        with _LIBRARY_FILE_LOCK:
+            cache_root = CONF["cache_dir"]
+            dest = os.path.join(cache_root, f"{cache_safe_guid(guid)}.{ext}")
+            os.replace(part, dest)
+            # 只有纯试听分支登记为可回收缓存；入库暂存、下载与收藏转存不登记。
+            pbc.publish_rolling(cache_root, dest)
+        request_playback_cache_sweep()
     logger.info("tee finalize done for %s: dest=%s", guid, dest)
     # issue #52 重复曲目/未知歌手-未知曲目：留档标题/歌手/格式，配合 missing metadata
     # 告警可定位重复文件对与元数据缺失来源；reused=1 表示复用已有文件未重复落盘
@@ -8101,13 +8615,9 @@ def _tee_finalize(part: str, guid: str, ext: str, info: dict | None, tee_enabled
         lyric = str(src.get("lyric") or src.get("lrc") or "")
         if lyric.strip():
             write_lyric_cache(guid, lyric, title, artist)
-    if not tee_enabled:
-        try:
-            purge_rolling(CONF["cache_dir"], keep=int(CONF.get("tee_cache_max", 2)))
-        except Exception as e:
-            logger.warning("Rolling cache purge failed: %s", e)
     result = {"dest": dest, "title": title, "artist": artist, "album": album}
     if save_user:
+        _wait_migrating_user(save_user)
         result.update(user_guid=save_user, root=tee_save_dir(user_guid=save_user))
     return result
 
@@ -8157,10 +8667,11 @@ async def _promote_deferred_cache(headers: dict, guid: str, cached: str,
     # 器 open(cached)——本任务与那次 open 并发。先让出事件循环一段，确保 open 已
     # 完成（fd 打开后 os.replace 不影响已打开句柄），再动文件；否则极端调度顺序
     # 下 replace 先于 open，当次响应体拿不到文件（重试可自愈，但没必要让它发生）。
-    await asyncio.sleep(0.5)
-    if not CONF.get("tee_save_enabled"):
-        return
+    release_cache = pbc.pin(os.path.basename(cached))
     try:
+        await asyncio.sleep(0.5)
+        if not CONF.get("tee_save_enabled"):
+            return
         src = dict(retained or {})
         title, artist, album = _tag_fields(src)
         title, artist, album = _tee_metadata_fallback(guid, title, artist, album, src, retained=retained)
@@ -8188,6 +8699,8 @@ async def _promote_deferred_cache(headers: dict, guid: str, cached: str,
         raise
     except Exception as e:
         logger.warning("deferred cache promote failed for %s: %s", guid, type(e).__name__)
+    finally:
+        release_cache()
 
 
 _rolling_promote_active: "set[object]" = set()
@@ -8209,6 +8722,7 @@ async def _promote_rolling_cache(guid: str, headers: "dict | None",
         if not cached or not _is_rolling_cache_stem(cached, guid):
             _dispatch_official_binding(guid, headers, None)
             return
+        release_cache = pbc.pin(os.path.basename(cached))
         src: dict = {}
         title, artist, album = _tee_metadata_fallback(guid, "", "", "", src)
         title = strip_source_tag(title)
@@ -8239,6 +8753,8 @@ async def _promote_rolling_cache(guid: str, headers: "dict | None",
     except Exception as e:
         logger.warning("rolling cache promote failed for %s: %s", guid, type(e).__name__)
     finally:
+        if "release_cache" in locals():
+            release_cache()
         scope = _storage_scope(headers) if CONF.get("tee_save_by_user") else ""
         _rolling_promote_active.discard(_save_task_key(guid, scope))
 
@@ -8287,6 +8803,9 @@ _scan_task: "asyncio.Task | None" = None
 _scan_pending_headers: "dict | None" = None
 _scan_state_by_user: "dict[str, dict]" = {}
 _ADMIN_SCAN_PATH = "/music/api/v1/shared-library/scan"
+# 未配置扫描路径时的内置补扫请求体（issue #180）：官方客户端调同一接口时带曲库
+# guid；按落盘文件所在曲库取不到时退回空 guid（issue 报告者实测可用）。
+_DEFAULT_SCAN_BODY = '{"guid":""}'
 
 
 def _parse_scan_raw(raw: str) -> "tuple[str, str]":
@@ -8352,8 +8871,12 @@ def _parse_scan_raw(raw: str) -> "tuple[str, str]":
     return path, body
 
 
-def _scan_config(user_guid: str = "") -> "tuple[str, str]":
-    """Resolve scan configuration with per-user override semantics."""
+def _scan_config(user_guid: str = "", *, allow_default: bool = False) -> "tuple[str, str]":
+    """Resolve scan configuration with per-user override semantics.
+
+    allow_default：全局没有配置扫描路径时启用内置补扫接口（issue #180）。用户在
+    映射里显式禁用（空串）或映射非法时不启用，照旧返回空。
+    """
     if user_guid:
         try:
             mapping = parse_user_map(CONF.get("library_scan_by_user"), kind="曲库重扫映射")
@@ -8361,7 +8884,10 @@ def _scan_config(user_guid: str = "") -> "tuple[str, str]":
                 return _parse_scan_raw(str(mapping[user_guid]))
         except ValueError:
             return "", ""
-    return _parse_scan_raw(str(CONF.get("library_scan_path") or ""))
+    path, body = _parse_scan_raw(str(CONF.get("library_scan_path") or ""))
+    if path or not allow_default:
+        return path, body
+    return _ADMIN_SCAN_PATH, _DEFAULT_SCAN_BODY
 
 
 def _scan_runs_without_credentials(scan_path: str) -> bool:
@@ -8433,7 +8959,8 @@ def _scan_slot(user_guid: str) -> tuple[float, "asyncio.Task | None", "dict | No
 
 def _set_scan_slot(user_guid: str, *, last_attempt: float | None = None,
                    task: "asyncio.Task | None" = None,
-                   pending_headers: "dict | None" = None, status: str = "") -> None:
+                   pending_headers: "dict | None" = None, status: str = "",
+                   default_body: str = "") -> None:
     global _scan_task, _scan_last_attempt, _scan_pending_headers
     if not user_guid:
         if last_attempt is not None:
@@ -8450,6 +8977,9 @@ def _set_scan_slot(user_guid: str, *, last_attempt: float | None = None,
         state["task"] = task
     if pending_headers is not None:
         state["pending_headers"] = pending_headers
+    if default_body:
+        # 内置补扫的请求体随本次待扫请求保存，由工作协程取用（issue #180）
+        state["default_body"] = default_body
     if status:
         state["status"] = status
         # 墙钟时间戳：UI「最近扫描」展示用（monotonic 只能算流逝，不能换算时刻）
@@ -8481,27 +9011,33 @@ async def _run_scan_worker(initial_wait: float, user_guid: str = "") -> None:
         cur_headers = pending
         _set_scan_slot(user_guid, pending_headers={}, status="running")
 
-        scan_path, scan_body = _scan_config()
-        if user_guid:
-            scan_path, scan_body = _scan_config(user_guid)
-        else:
-            scan_path, scan_body = _scan_config()
+        scan_path, scan_body = _scan_config(user_guid) if user_guid else _scan_config()
+        using_default = False
+        if not scan_path and user_guid:
+            # 内置补扫（issue #180）：绑定等入库卡住时请求的补扫。只借用本次触发
+            # 用户自己的登录态，不走管理员会话；用户被显式禁用或开关已关则不发。
+            default_body = str(_scan_state(user_guid).get("default_body") or "")
+            if (default_body and CONF.get("bind_scan_fallback")
+                    and _scan_config(user_guid, allow_default=True)[0]):
+                scan_path, scan_body, using_default = _ADMIN_SCAN_PATH, default_body, True
         if not scan_path:
             _set_scan_slot(user_guid, pending_headers={}, status="disabled")
             return
 
         _set_scan_slot(user_guid, last_attempt=time.monotonic(), status="sending")
         outcome = "exception"
+        admin_detail = ""
         admin_configured = bool(CONF.get("scan_admin_username") and CONF.get("scan_admin_password"))
         for attempt in range(2):
             try:
                 client = get_upstream_client(app)
-                if admin_configured and scan_path == _ADMIN_SCAN_PATH:
+                if admin_configured and scan_path == _ADMIN_SCAN_PATH and not using_default:
                     try:
                         scan_headers = await _scan_admin_session.headers(CONF)
                         scan_headers["authx"] = authx_header(scan_path, scan_body)
                     except ScanAuthError as exc:
                         outcome = f"admin_{exc.code}"
+                        admin_detail = exc.detail
                         if attempt == 0:
                             _scan_admin_session.invalidate()
                             continue
@@ -8513,17 +9049,19 @@ async def _run_scan_worker(initial_wait: float, user_guid: str = "") -> None:
                 outcome = "exception"
             if outcome == "ok" or attempt:
                 break
-            if admin_configured and scan_path == _ADMIN_SCAN_PATH:
+            if admin_configured and scan_path == _ADMIN_SCAN_PATH and not using_default:
                 _scan_admin_session.invalidate()
                 continue
             break
 
         if outcome == "ok":
-            logger.info("Library scan triggered for user=%s", user_guid or "global")
+            logger.info("Library scan triggered for user=%s%s", user_guid or "global",
+                        " (built-in bind nudge)" if using_default else "")
         else:
             # 仅记录阶段结果；路径查询参数与上游正文都可能包含凭据。
-            logger.warning("Library scan not confirmed for user=%s: reason=%s",
-                           user_guid or "global", outcome)
+            logger.warning("Library scan not confirmed for user=%s: reason=%s%s",
+                           user_guid or "global", outcome,
+                           f" detail={admin_detail}" if admin_detail else "")
         _set_scan_slot(user_guid, status=outcome)
 
         # 检查是否在发送期间或冷却期间又有新文件落盘进队列
@@ -8540,7 +9078,8 @@ async def _run_scan_worker(initial_wait: float, user_guid: str = "") -> None:
             _scan_state(user_guid)["task"] = None
 
 
-def _schedule_library_scan(headers: dict | None, user_guid: str = "") -> None:
+def _schedule_library_scan(headers: dict | None, user_guid: str = "", *,
+                           allow_default: bool = False, default_body: str = "") -> None:
     """落盘进曲库后通知官方重扫（FNMUSIC_LIBRARY_SCAN_PATH 为空=禁用）。
 
     官方扫描接口无公开资料：配置「路径|JSON体」（如
@@ -8548,8 +9087,14 @@ def _schedule_library_scan(headers: dict | None, user_guid: str = "") -> None:
     可配置延迟合并窗口（连续落盘多首只发一次）+ 冷却窗口（成功与失败都节流）。
     凭证头只透传会话级认证（如 cookie/authorization），剔除路径绑定的 authx 签名。
     冷却期内若有新文件落盘，记录待扫任务，冷却结束后自动补扫，防止漏扫。
+
+    allow_default/default_body：绑定等入库卡住时的内置补扫（issue #180）。只在
+    未配置扫描路径、且该用户未被显式禁用时生效，请求体由调用方按落盘文件所在
+    曲库给出；落盘触发的常规扫描不带这两个参数，默认仍然关闭。
     """
-    scan_path, _scan_body = _scan_config(user_guid)
+    if allow_default and not (user_guid and default_body):
+        allow_default = False
+    scan_path, _scan_body = _scan_config(user_guid, allow_default=allow_default)
     # 管理员扫描路径不需要用户凭证：启动时的目录改名没有用户请求，也能触发扫描。
     admin_only = _scan_runs_without_credentials(scan_path)
     if not scan_path or (not headers and not admin_only):
@@ -8570,7 +9115,8 @@ def _schedule_library_scan(headers: dict | None, user_guid: str = "") -> None:
     is_running = task is not None and not task.done()
 
     if is_running or in_cooldown:
-        _set_scan_slot(user_guid, pending_headers=safe_headers, status="pending")
+        _set_scan_slot(user_guid, pending_headers=safe_headers, status="pending",
+                       default_body=default_body)
         if not is_running:
             # 当前没有正在跑的任务，但处于冷却期：启动后台协程等待剩余冷却时间后触发
             wait_s = max(0.0, cooldown - (now - last_attempt))
@@ -8579,7 +9125,8 @@ def _schedule_library_scan(headers: dict | None, user_guid: str = "") -> None:
         return
 
     # 不在冷却期且无正在运行的任务：立即调度工作协程
-    _set_scan_slot(user_guid, pending_headers=safe_headers, status="pending")
+    _set_scan_slot(user_guid, pending_headers=safe_headers, status="pending",
+                   default_body=default_body)
     delay_cfg = CONF.get("scan_delay_s")
     delay = max(float(0.0 if delay_cfg is None else delay_cfg), 0.0)
     new_task = asyncio.create_task(_run_scan_worker(delay, user_guid))
@@ -9504,6 +10051,17 @@ def _direct_source_config() -> str:
                       sort_keys=True, default=str)
 
 
+def _direct_http_blocked(url: str) -> bool:
+    """「允许 HTTP」关闭时，非 https 的直链不下发给客户端。
+
+    只看地址自身的协议：lx 回传的 protocol 字段默认 https，musicdl 的 protocol
+    字段表示媒体类型（普通流或 HLS），都不能用来判断传输协议。
+    """
+    if CONF.get("direct_allow_http"):
+        return False
+    return urlsplit(str(url)).scheme.lower() != "https"
+
+
 def _direct_file_response_guard(request: Request, guid: str, path: str) -> Response | None:
     if request.query_params.get("_ext_hls_stub") == "1":
         return None
@@ -9513,7 +10071,9 @@ def _direct_file_response_guard(request: Request, guid: str, path: str) -> Respo
         return None
     scope = _direct_scope(request)
     if _nonzero_range(request.headers.get("range")):
-        if not _DIRECT_FILE_BINDINGS.matches(scope, guid, path):
+        # 策略改道期间的续传按「直连关闭」处理：不因缺少文件指纹而拒绝
+        if (not _DIRECT_FILE_BINDINGS.matches(scope, guid, path)
+                and not _direct_policy_relayed(scope, guid)):
             return _direct_error(409, "range_identity_unavailable")
     else:
         try:
@@ -9588,10 +10148,19 @@ async def _direct_redirect_response(request: Request, guid: str) -> Response | N
         if (generation != _DIRECT_PLAY_GENERATIONS[provider] or config != _direct_source_config()
                 or not CONF.get(_DIRECT_PLAY_CONF_KEYS[provider]) or not _source_enabled(guid)):
             return _direct_error(409, "generation_changed")
+        if _direct_http_blocked(target.url):
+            # 按策略跳过直连，不属于直连失败：地址已通过公网校验，只是协议不符合
+            # 当前设置。不建立绑定并返回 None，由调用方沿用 NAS 中转链路。
+            fn_diag(logger, "direct_bypassed", guid=guid, provider=provider,
+                    reason="http_disabled", host=hostname_for_log(target.url))
+            _remember_direct_policy_relay(scope, guid)
+            return None
         binding = _DIRECT_TARGET_BINDINGS.put(
             scope, guid, target, generation,
             min(300.0, target.reuse_deadline - time.monotonic()),
         )
+        # 恢复直连后，这个客户端的续传重新按直连规则处理
+        _DIRECT_POLICY_RELAY.pop(f"{scope}\0{guid}", None)
         _DIRECT_FILE_BINDINGS.forget(scope, guid)
     else:
         decision = await asyncio.to_thread(validate_media_url, binding.target.url, require_https=False)
@@ -10126,10 +10695,23 @@ async def _resume_part_download(guid: str, part: str, written: int, expected: in
 _BIND_POLL_INTERVAL_S = 3.0
 _BIND_RETRY_THROTTLE_S = 60.0
 _BIND_RETRY_BATCH = 5
+# issue #180：每轮最多检查的 pending 条目数；缺文件、退避中的条目不占派发名额
+_BIND_RETRY_SCAN_LIMIT = 4 * _BIND_RETRY_BATCH
+# 等待入库超时后的重试退避：60 秒起逐次翻倍、封顶 15 分钟
+_BIND_RETRY_BACKOFF_BASE_S = 60.0
+_BIND_RETRY_BACKOFF_MAX_S = 900.0
+# 绑定等入库卡住时的内置补扫：落盘后先给官方文件事件留出的宽限，以及同一用户
+# 两次补扫的最短间隔
+_BIND_SCAN_GRACE_S = 15.0
+_BIND_SCAN_MIN_INTERVAL_S = 300.0
 # guid -> user_guid -> {"fav": bool, "playlists": set[str], "headers": dict}
 _bind_pending: "dict[str, dict[str, dict]]" = {}
 _bind_tasks: "dict[tuple[str, str], asyncio.Task]" = {}
 _bind_retry_last: "dict[str, float]" = {}
+_bind_retry_cursor: "dict[str, int]" = {}
+# user_guid -> guid -> (等待入库超时次数, 下次可重试的 monotonic 时刻)
+_bind_retry_backoff: "dict[str, dict[str, tuple[int, float]]]" = {}
+_bind_scan_last: "dict[str, float]" = {}
 
 
 def _register_bind_intent(guid: str, user_guid: str, headers: "dict | None",
@@ -10166,6 +10748,96 @@ def _open_music_db(db: str):
     except sqlite3.Error as exc:
         logger.debug("official music db open failed: %s", type(exc).__name__)
         return None
+
+
+def _note_bind_wait_timeout(user_guid: str, guid: str) -> None:
+    """等待官方入库超时：记一次失败并按指数退避，暂时不再占用重试名额。"""
+    bucket = _bind_retry_backoff.setdefault(user_guid, {})
+    fails = bucket.get(guid, (0, 0.0))[0] + 1
+    delay = min(_BIND_RETRY_BACKOFF_BASE_S * (2 ** min(fails - 1, 4)), _BIND_RETRY_BACKOFF_MAX_S)
+    bucket[guid] = (fails, time.monotonic() + delay)
+
+
+def _clear_bind_backoff(user_guid: str, guid: str) -> None:
+    bucket = _bind_retry_backoff.get(user_guid)
+    if bucket and guid in bucket:
+        bucket.pop(guid, None)
+        if not bucket:
+            _bind_retry_backoff.pop(user_guid, None)
+
+
+def _bind_in_backoff(user_guid: str, guid: str) -> bool:
+    entry = _bind_retry_backoff.get(user_guid, {}).get(guid)
+    return bool(entry and time.monotonic() < entry[1])
+
+
+def _default_scan_body(dest: str = "") -> str:
+    """内置补扫的请求体：官方客户端调扫描接口时带曲库 guid，按落盘文件所在曲库取。
+
+    官方库读不了、或文件不在任何共享曲库目录下时退回空 guid。
+    """
+    db = str(CONF.get("music_db") or "")
+    if not db or not dest:
+        return _DEFAULT_SCAN_BODY
+    try:
+        folder = os.path.dirname(os.path.realpath(dest))
+    except OSError:
+        folder = os.path.dirname(dest)
+    try:
+        with _musicdb_privileged_read():
+            con = _open_music_db(db)
+            if con is None:
+                return _DEFAULT_SCAN_BODY
+            try:
+                rows = con.execute("SELECT guid, path FROM shared_library ORDER BY id").fetchall()
+            finally:
+                con.close()
+    except Exception as exc:
+        logger.debug("shared library lookup unavailable: %s", type(exc).__name__)
+        return _DEFAULT_SCAN_BODY
+    for guid, path in rows:
+        guid = str(guid or "").strip()
+        path = str(path or "").strip()
+        if not guid or not path:
+            continue
+        try:
+            root = os.path.realpath(path)
+        except OSError:
+            root = path
+        prefix = root.rstrip(os.sep) + os.sep
+        if folder == root or folder.startswith(prefix):
+            return json.dumps({"guid": guid}, separators=(",", ":"))
+    return _DEFAULT_SCAN_BODY
+
+
+def _bind_nudge_ready(user_guid: str) -> bool:
+    """此刻补扫会不会真的发出：同一用户的间隔已过，且确有可用的扫描接口。"""
+    now = time.monotonic()
+    if now - _bind_scan_last.get(user_guid, -_BIND_SCAN_MIN_INTERVAL_S) < _BIND_SCAN_MIN_INTERVAL_S:
+        return False
+    if _scan_config(user_guid)[0]:
+        return True
+    return bool(CONF.get("bind_scan_fallback") and _scan_config(user_guid, allow_default=True)[0])
+
+
+def _nudge_stuck_library_scan(headers: "dict | None", user_guid: str, dest: str, *,
+                              default_body: str | None = None) -> None:
+    """绑定等到入库卡住：请官方补扫一次（同一用户 _BIND_SCAN_MIN_INTERVAL_S 内至多一次）。
+
+    已配置扫描路径时照旧走配置的路径与凭据；未配置且该用户未被显式禁用时启用
+    内置补扫接口，只借用本次触发用户自己的登录态（issue #180）。
+
+    default_body 由绑定任务在线程里算好传入；直接调用不传时在这里同步计算。
+    """
+    if not _bind_nudge_ready(user_guid):
+        # 没有可用的扫描接口或间隔未到：不记间隔、不打日志，只等官方自行扫描
+        return
+    _bind_scan_last[user_guid] = time.monotonic()
+    logger.info("Official bind waiting for indexing; requesting library scan for user=%s", user_guid)
+    if default_body is None:
+        default_body = _default_scan_body(dest)
+    _schedule_library_scan(headers, user_guid=user_guid, allow_default=True,
+                           default_body=default_body)
 
 
 def _path_identity(path: str) -> str:
@@ -10559,8 +11231,12 @@ def _dispatch_official_binding(guid: str, headers: "dict | None", meta: "dict | 
         return
     completed_user = str((meta or {}).get("user_guid") or "")
     for user_guid in list(users):
-        if headers and (not CONF.get("tee_save_by_user") or user_guid == completed_user):
-            users[user_guid]["headers"] = dict(headers)
+        intent = users[user_guid]
+        # 只用本次触发者自己的登录态刷新触发者自己的意图。其他用户沿用各自登记时的登录态：
+        # 共享曲库下一首歌对应多个用户的收藏意图，不能拿别人的 cookie 去写对方的官方收藏
+        # 或请求补扫（登录态过期由各自读取收藏列表时的自愈重试刷新）。
+        if headers and user_guid == completed_user:
+            intent["headers"] = dict(headers)
         key = (guid, user_guid)
         existing = _bind_tasks.get(key)
         if existing is not None and not existing.done():
@@ -10618,17 +11294,36 @@ async def _bind_official_task(guid: str, user_guid: str, meta: "dict | None") ->
         return _lookup_official_track_guid(
             title, artist, album, dest, allow_tag_fallback=allow_tag_fallback)
 
+    started = time.monotonic()
+    nudged = False
+    # 等待上限不到两个宽限期时（FNMUSIC_OFFICIAL_BIND_TIMEOUT_S 可低到 10 秒），宽限期缩到上限的一半，
+    # 给补扫留出生效时间；否则补扫永远轮不到。
+    scan_grace_s = min(_BIND_SCAN_GRACE_S, timeout_s / 2)
     official_guid, reason = await asyncio.to_thread(_lookup)
     while not official_guid and time.monotonic() < deadline:
         await asyncio.sleep(_BIND_POLL_INTERVAL_S)
         official_guid, reason = await asyncio.to_thread(_lookup)
+        if (not official_guid and reason == "path-not-indexed" and not nudged
+                and time.monotonic() - started >= scan_grace_s
+                and await asyncio.to_thread(os.path.isfile, dest)
+                and _bind_nudge_ready(user_guid)):
+            # 文件已在盘上却迟迟未被官方收录：等过宽限期仍未入库，请官方补扫一次
+            # （issue #180）。默认配置下没有扫描路径，这里原本只能空等到超时。
+            nudged = True
+            # 内置接口的请求体要读官方库（特权只读租约 + SQLite），放到线程里算，不卡事件循环。
+            default_body = ""
+            if not _scan_config(user_guid)[0]:
+                default_body = await asyncio.to_thread(_default_scan_body, dest)
+            _nudge_stuck_library_scan(headers, user_guid, dest, default_body=default_body)
     if not official_guid:
         logger.info(
             "Official bind wait timeout for %s path=%s title=%r artist=%r album=%r reason=%s："
             "官方曲库尚未收录或未能唯一匹配，保留本地映射待自愈重试",
             guid, dest, title, artist, album, reason,
         )
+        _note_bind_wait_timeout(user_guid, guid)
         return
+    _clear_bind_backoff(user_guid, guid)
     if intent.get("fav") and _fav_bind_pending(guid, user_guid):
         ok = await _official_upstream_write(
             "POST", "/music/api/v1/favorite-track/create", headers, {"trackGUID": official_guid},
@@ -10859,6 +11554,10 @@ async def _maybe_retry_official_binds(request: Request, user_guid: str,
     绝不持久化。歌单（plt）意图恢复前必须通过 add-track 同款的意图判定
     （issue #120）：无法证实为用户显式保存的歌单一律不恢复绑定意图，防止
     升级前自动播放列表的存量 pending 继续触发绑定/转存；收藏意图不受影响。
+
+    issue #180：收藏 pending 不再固定取队头一批。按用户的轮转游标从上一轮停下
+    的位置继续检查，盘上没有文件的条目跳过且不占名额，等待入库超时的条目按
+    退避暂缓——队头条目永远绑不上时，后面的条目也会轮到。缺文件一律不补下载。
     """
     if not CONF.get("fav_auto_bind") or not user_guid:
         return
@@ -10881,29 +11580,45 @@ async def _maybe_retry_official_binds(request: Request, user_guid: str,
         return
     _bind_retry_last[user_guid] = now
     headers = copy_incoming_headers(request)
-    for guid in fav_guids[:_BIND_RETRY_BATCH]:
+    by_user = bool(CONF.get("tee_save_by_user"))
+    # (guid, 已落盘文件)；按用户目录模式下由 _ensure_user_saved 负责找文件，第二项为空
+    ready: "list[tuple[str, str]]" = []
+    seen: set[str] = set()
+
+    start = _bind_retry_cursor.get(user_guid, 0) % len(fav_guids) if fav_guids else 0
+    for offset, guid in enumerate(fav_guids[start:] + fav_guids[:start]):
+        if offset >= _BIND_RETRY_SCAN_LIMIT or len(ready) >= _BIND_RETRY_BATCH:
+            break
+        _bind_retry_cursor[user_guid] = (start + offset + 1) % len(fav_guids)
+        if _bind_in_backoff(user_guid, guid):
+            continue
         _register_bind_intent(guid, user_guid, headers, None)
-    restored_playlists: list[str] = []
+        cached = "" if by_user else (find_cache_file(guid) or "")
+        if by_user or cached:
+            seen.add(guid)
+            ready.append((guid, cached))
+
     skipped_playlists = 0
     for playlist_guid, guids in plt_guids.items():
         if (await _playlist_download_intent(request, user_guid, playlist_guid)
                 != PLAYLIST_INTENT_EXPLICIT_SAVE):
             skipped_playlists += 1
             continue
-        restored_playlists.append(playlist_guid)
         for guid in guids[:_BIND_RETRY_BATCH]:
             _register_bind_intent(guid, user_guid, headers, playlist_guid)
+            if len(ready) >= _BIND_RETRY_BATCH or guid in seen:
+                continue
+            cached = "" if by_user else (find_cache_file(guid) or "")
+            if by_user or cached:
+                seen.add(guid)
+                ready.append((guid, cached))
     if skipped_playlists:
         fn_diag(logger, "playlist_bind_retry_skipped", user=str(user_guid)[:40],
                 playlists=skipped_playlists, reason=PLAYLIST_INTENT_UNKNOWN)
-    uniq = list(dict.fromkeys(
-        fav_guids + [g for pl in restored_playlists for g in plt_guids[pl]]))
-    for guid in uniq[:_BIND_RETRY_BATCH]:
-        if CONF.get("tee_save_by_user"):
+    for guid, cached in ready:
+        if by_user:
             _ensure_user_saved(guid, headers, gate_key="fav_auto_bind")
-            continue
-        cached = find_cache_file(guid)
-        if cached and _is_rolling_cache_stem(cached, guid):
+        elif cached and _is_rolling_cache_stem(cached, guid):
             # 试听/暂存缓存先转存进曲库，再由转存完成路径调度绑定（issue #82）
             _schedule_rolling_promote(guid, headers, cached)
         elif cached:
@@ -11206,7 +11921,6 @@ async def _ensure_local_transcode(guid: str, match: dict) -> "tc.Session | None"
             bitrate=str(CONF.get("transcode_bitrate") or "128k"),
             hls_time=float(CONF.get("transcode_hls_time") or 10),
             max_active=max(1, int(CONF.get("transcode_max_sessions") or 2)),
-            max_cache_bytes=max(16, int(CONF.get("transcode_cache_max_mb") or 512)) * 1024 * 1024,
             headers=None, source_fingerprint=fingerprint,
             on_failure=lambda failed: _on_hls_segment_failure(guid, failed),
         )
@@ -11251,12 +11965,20 @@ async def stream_track(request: Request, subpath: str = ""):
     online_playback = (
         _active_online_playback(playback_key) if range_header is not None or request.method == "HEAD" else None
     )
+    # 被「允许 HTTP」改走 NAS 中转的续传按「直连关闭」处理：不查直链绑定，也不因缺少
+    # 续传记录返回 409，长时间暂停后的拖动进度与直连关闭时一致。
+    policy_relay_range = (
+        online_playback is None and _nonzero_range(range_header)
+        and request.query_params.get("_ext_hls_stub") != "1"
+        and _direct_policy_relayed(_direct_scope(request), guid))
     if (online_playback is None and _nonzero_range(range_header) and request.query_params.get("_ext_hls_stub") != "1"
+            and not policy_relay_range
             and _DIRECT_TARGET_BINDINGS.known(_direct_scope(request), guid)):
         return await _direct_redirect_response(request, guid)
     source = source_from_online_guid(guid)
     provider = source if source in ("netease", "lx") else "musicdl"
     if (online_playback is None and _nonzero_range(range_header) and request.query_params.get("_ext_hls_stub") != "1"
+            and not policy_relay_range
             and CONF.get(_DIRECT_PLAY_CONF_KEYS[provider])
             and not _DIRECT_FILE_BINDINGS.matches(_direct_scope(request), guid)):
         return _direct_error(409, "range_identity_unavailable")
@@ -11280,9 +12002,10 @@ async def stream_track(request: Request, subpath: str = ""):
                 return guarded
             fn_diag(logger, "direct_bypassed", guid=guid, reason="cache_hit")
             return await _stream_head_response(request, guid, cached, range_header)
-        direct = await _direct_redirect_response(request, guid)
-        if direct is not None:
-            return direct
+        if not policy_relay_range:
+            direct = await _direct_redirect_response(request, guid)
+            if direct is not None:
+                return direct
         return await _stream_head_response(request, guid, cached, range_header)
     # 本地曲库命中优先于普通试听缓存（规格）：命中且可播则完全不触在线链路
     # Active online requests must keep their byte layout after a library file appears.
@@ -11309,7 +12032,10 @@ async def stream_track(request: Request, subpath: str = ""):
         fn_diag(logger, "direct_bypassed", guid=guid, reason="cache_hit")
         if CONF.get("tee_save_by_user"):
             _ensure_user_saved(guid, copy_incoming_headers(request), gate_key="tee_save_enabled")
-        if CONF.get("tee_save_enabled") and _is_deferred_cache_file(guid, cached):
+        # find_cache_file 也命中 .ref 指向的曲库和旧缓存目录；它们不能以
+        # 同名文件冒充当前缓存，符号链接也不属于回收器管理的普通文件。
+        active_cache = _is_rolling_cache_stem(cached, guid) and not os.path.islink(cached)
+        if active_cache and CONF.get("tee_save_enabled") and _is_deferred_cache_file(guid, cached):
             # 元数据缺失暂存 cache 的曲目（issue #52）：重播时补齐元数据转正进曲库。
             # retained/headers 在请求上下文内先取好，重活放后台任务不阻塞出流。
             promote_headers = copy_incoming_headers(request)
@@ -11318,9 +12044,12 @@ async def stream_track(request: Request, subpath: str = ""):
         ext = os.path.splitext(cached)[1].lstrip(".") or "mp3"
         localmatch.clear_served(guid)
         _ONLINE_PLAYBACK.pop(playback_key, None)
-        return serve_file_with_range(cached, range_header, media_type_for_ext(ext),
-                                     delivery_kind="cached", delivery_guid=guid)
-    if online_playback is None:
+        response = serve_file_with_range(cached, range_header, media_type_for_ext(ext),
+                                         delivery_kind="cached", delivery_guid=guid)
+        if active_cache:
+            response = pbc.protect_response(response, CONF["cache_dir"], os.path.basename(cached))
+        return response
+    if online_playback is None and not policy_relay_range:
         direct = await _direct_redirect_response(request, guid)
         if direct is not None:
             if direct.status_code == 302:
@@ -11533,7 +12262,6 @@ async def _start_transcode_session(request: Request, guid: str) -> "tc.Session |
             bitrate=str(CONF.get("transcode_bitrate") or "128k"),
             hls_time=float(CONF.get("transcode_hls_time") or 10),
             max_active=max(1, int(CONF.get("transcode_max_sessions") or 2)),
-            max_cache_bytes=max(16, int(CONF.get("transcode_cache_max_mb") or 512)) * 1024 * 1024,
             headers=headers,
         )
     except Exception as e:  # noqa: BLE001
@@ -11594,6 +12322,7 @@ async def track_hls(request: Request, guid: str, filename: str = "preset.m3u8"):
         if filename != "preset.m3u8" and rendition != sess.rendition:
             return JSONResponse(content={"code": 404, "msg": "segment unavailable", "data": None}, status_code=404)
         tc.lease_playback(sess, float(CONF.get("transcode_ttl_s") or 90))
+        hls_cache_rel = "hls/" + os.path.basename(sess.directory)
         if filename == "preset.m3u8":
             # 新播放过程从此固定实际音频版本（本地/在线），分片不得跨版本混供
             playlist = tc.playlist_text(sess)
@@ -11626,8 +12355,11 @@ async def track_hls(request: Request, guid: str, filename: str = "preset.m3u8"):
                 return Response(status_code=404)
             paths = [os.path.join(sess.directory, segment.filename) for segment in segments]
             try:
-                return serve_segment_sequence_with_range(
+                response = serve_segment_sequence_with_range(
                     paths, request.headers.get("range"), "video/iso.segment")
+                if request.method == "HEAD":
+                    return Response(status_code=response.status_code, headers=dict(response.headers))
+                return pbc.protect_response(response, CONF["cache_dir"], hls_cache_rel)
             except OSError:
                 _on_hls_segment_failure(guid, sess)
                 return Response(status_code=404)
@@ -11638,6 +12370,9 @@ async def track_hls(request: Request, guid: str, filename: str = "preset.m3u8"):
                 return Response(status_code=404)
             media = "audio/mp4" if filename == tc.INIT_NAME else "video/iso.segment"
             try:
+                if request.method == "HEAD":
+                    response = serve_file_with_range(path, request.headers.get("range"), media)
+                    return Response(status_code=response.status_code, headers=dict(response.headers))
                 fp = open(path, "rb")
                 size = os.fstat(fp.fileno()).st_size
                 rng = parse_http_range(request.headers.get("range"), size)
@@ -11651,9 +12386,10 @@ async def track_hls(request: Request, guid: str, filename: str = "preset.m3u8"):
                 if "fp" in locals():
                     fp.close()
                 return Response(status_code=404)
-            return serve_file_with_range(path, request.headers.get("range"), media,
-                                         delivery_kind="hls", delivery_guid=guid,
-                                         opened_file=fp, first_chunk=first)
+            response = serve_file_with_range(path, request.headers.get("range"), media,
+                                             delivery_kind="hls", delivery_guid=guid,
+                                             opened_file=fp, first_chunk=first)
+            return pbc.protect_response(response, CONF["cache_dir"], hls_cache_rel)
         _on_hls_segment_failure(guid, sess)
         return JSONResponse(content={"code": 404, "msg": "segment unavailable", "data": None}, status_code=404)
 
@@ -11673,8 +12409,7 @@ async def track_transcode_session(request: Request):
     if request.url.path.endswith("/heartbeat"):
         tc.heartbeat(guid)
         try:
-            await tc.maintain(CONF["cache_dir"], float(CONF.get("transcode_ttl_s") or 90),
-                              max(16, int(CONF.get("transcode_cache_max_mb") or 512)) * 1024 * 1024)
+            await tc.maintain(CONF["cache_dir"], float(CONF.get("transcode_ttl_s") or 90))
         except Exception:  # noqa: BLE001
             pass
     else:
@@ -13423,6 +14158,10 @@ async def _probe_upstream_auth(request: Request, client: httpx.AsyncClient) -> t
     返回 (is_authed, user_guid, error_response)。
     """
     headers = copy_incoming_headers(request)
+    # 飞牛服务端校验 authx 与请求路径匹配，探测 /user/me 时需重签路径签名，避免复用原接口签名触发误判
+    for header_key in list(headers.keys()):
+        if header_key.lower() == "authx":
+            headers[header_key] = authx_header("/music/api/v1/user/me")
     try:
         probe_req = client.build_request("GET", "/music/api/v1/user/me", headers=headers)
         probe_resp = await client.send(probe_req)
@@ -13603,6 +14342,8 @@ async def favorite_track_create(request: Request):
             content={"code": -1, "msg": "收藏保存失败，请稍后重试", "data": None}
         )
 
+    # 重新收藏是一次新的绑定意图：清掉此前等待入库超时攒下的退避（issue #180）
+    _clear_bind_backoff(user_guid, guid)
     _register_fav_autobind(request, guid, user_guid)
     return JSONResponse(content={"code": 0, "msg": "", "data": None})
 
@@ -13654,6 +14395,7 @@ async def favorite_track_delete(request: Request):
             content={"code": -1, "msg": "取消收藏失败，请稍后重试", "data": None}
         )
 
+    _clear_bind_backoff(user_guid, guid)
     entry = lookup_bind_entry(user_guid, guid)
     if entry and entry.get("fav"):
         # 该曲已完成官方绑定（旧会话假 id）：同步撤销官方收藏
@@ -13664,6 +14406,152 @@ async def favorite_track_delete(request: Request):
             _forget_bind(user_guid, guid, fav=True)
 
     return JSONResponse(content={"code": 0, "msg": "", "data": None})
+
+
+def _epoch_seconds(value: object) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _favorite_list_window(request: Request) -> "tuple[int, int] | None":
+    """收藏列表请求的页码与页大小。没带 size 时算不出在线条目该落在哪一页，返回 None。"""
+    raw_size = request.query_params.get("size")
+    if raw_size is None:
+        return None
+    try:
+        page = max(int(request.query_params.get("page") or 1), 1)
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        size = int(raw_size or 50)
+    except (TypeError, ValueError):
+        size = 50
+    if size != -1 and size < 1:
+        size = 50
+    return page, size
+
+
+def _favorite_time_sort(request: Request, applied_sort: object) -> "bool | None":
+    """官方收藏列表是否按收藏时间排序：返回是否为升序；不是时间排序时返回 None。
+
+    以官方实际生效的排序（响应里的 data.sort）为准，响应没带时才看请求参数；
+    官方前端请求用的字段名是 favoriteAt（客户端把 createdAt 映射后发出）。
+    """
+    for raw in (applied_sort, request.query_params.get("sort")):
+        text = str(raw or "").strip().lower()
+        if not text:
+            continue
+        field, _, order = text.partition(",")
+        if field.strip() != "favoriteat":
+            return None
+        return order.strip() == "asc"
+    return False
+
+
+def _official_favorite_timeline(user_guid: str) -> "list[tuple[int, str]] | None":
+    """当前用户在官方库的收藏时间线：[(收藏时间 epoch 秒, 曲目 guid)]，时间倒序。
+
+    官方收藏列表按收藏时间排序，但条目本身不带收藏时间（issue #180 核实）。
+    要把在线收藏按收藏时间穿插进去，只能在 root 只读租约内读一次官方库。
+    库读不了或结构不符时返回 None，调用方保持原有顺序。
+    """
+    db = str(CONF.get("music_db") or "")
+    if not db or not user_guid:
+        return None
+    with _musicdb_privileged_read():
+        con = _open_music_db(db)
+        if con is None:
+            return None
+        try:
+            rows = con.execute(
+                "SELECT strftime('%s', ft.created_at), t.guid"
+                " FROM favorite_track ft JOIN user u ON u.id = ft.user_id"
+                " JOIN track t ON t.id = ft.track_id WHERE u.guid = ?",
+                (user_guid,),
+            ).fetchall()
+        except sqlite3.Error as exc:
+            logger.debug("official favorite timeline unavailable: %s", type(exc).__name__)
+            return None
+        finally:
+            con.close()
+    timeline: "list[tuple[int, str]]" = []
+    unparseable = 0
+    for created, track_guid in rows:
+        try:
+            timeline.append((int(created), str(track_guid or "")))
+        except (TypeError, ValueError):
+            # 个别行的时间格式异常只跳过这一行；全部读不出时间才退回旧顺序
+            unparseable += 1
+    if unparseable and not timeline:
+        return None
+    timeline.sort(key=lambda item: item[0], reverse=True)
+    return timeline
+
+
+def _merge_favorites_by_time(official_list: list, online_tracks: list, online_stamps: list,
+                             timeline: "list[tuple[int, str]]", page: int, size: int,
+                             ascending: bool) -> "list | None":
+    """把在线收藏按收藏时间穿插进官方当前页（issue #180）。
+
+    官方条目保持上游顺序。在线条目按「官方库里收藏时间比它新（升序时比它旧）
+    的条数」算出全局位次，落到按 size 切页后所属的那一页，再按时间插进该页：
+    每条只出现一次，新收藏与官方新收藏一样排在最前。时间相同的官方在前。
+    官方条目在收藏时间线里对不上时返回 None。
+    """
+    by_guid = {guid: created for created, guid in timeline}
+    official_stamps = []
+    for item in official_list:
+        stamp = by_guid.get(str(item.get("guid") or "")) if isinstance(item, dict) else None
+        if stamp is None:
+            return None
+        official_stamps.append(stamp)
+    times_asc = sorted(created for created, _ in timeline)
+
+    kept: "list[tuple[int, dict]]" = []
+    for created, obj in zip(online_stamps, online_tracks):
+        if size == -1:
+            target = 1
+        elif ascending:
+            target = bisect.bisect_left(times_asc, created) // size + 1
+        else:
+            target = (len(times_asc) - bisect.bisect_right(times_asc, created)) // size + 1
+        if target == page:
+            kept.append((created, obj))
+    if ascending:
+        kept.reverse()
+
+    merged: list = []
+    index = 0
+    for item, stamp in zip(official_list, official_stamps):
+        while index < len(kept) and (kept[index][0] < stamp if ascending else kept[index][0] > stamp):
+            merged.append(kept[index][1])
+            index += 1
+        merged.append(item)
+    merged.extend(obj for _, obj in kept[index:])
+    return merged
+
+
+async def _favorites_page(request: Request, upstream_json: dict, official_list: list,
+                          online_tracks: list, online_stamps: list, user_guid: str) -> list:
+    """官方当前页 + 在线收藏。按收藏时间穿插；条件不具备时保持原来的接在官方页之后。"""
+    if not online_tracks:
+        return official_list
+    appended = official_list + online_tracks
+    window = _favorite_list_window(request)
+    if window is None:
+        return appended
+    data = upstream_json.get("data")
+    ascending = _favorite_time_sort(request, data.get("sort") if isinstance(data, dict) else None)
+    if ascending is None:
+        return appended
+    timeline = await asyncio.to_thread(_official_favorite_timeline, user_guid)
+    if timeline is None:
+        return appended
+    merged = _merge_favorites_by_time(
+        official_list, online_tracks, online_stamps, timeline, window[0], window[1], ascending)
+    return appended if merged is None else merged
 
 
 @app.get("/music/api/v1/favorite-track/list")
@@ -13742,19 +14630,25 @@ async def favorite_track_list(request: Request):
     template = official_track_template(official_list)
 
     # 按 createdAt 倒序
-    fav_items_sorted = sorted(fav_items, key=lambda x: x.get("createdAt", 0), reverse=True)
+    fav_items_sorted = sorted(fav_items, key=lambda x: _epoch_seconds(x.get("createdAt")), reverse=True)
     online_tracks = []
+    online_stamps: "list[int]" = []
     for it in fav_items_sorted:
         g = str(it.get("guid") or "")
         if not g:
             continue
         snapshot = it.get("track") if isinstance(it.get("track"), dict) else None
-        obj = build_favorite_track_obj(g, _snapshot_to_info(snapshot) if snapshot else None, created_at=it.get("createdAt"), template=template)
+        created = _epoch_seconds(it.get("createdAt"))
+        obj = build_favorite_track_obj(g, _snapshot_to_info(snapshot) if snapshot else None, created_at=created or None, template=template)
         obj["isFavorite"] = True
         online_tracks.append(disguise_client_json(obj))
+        online_stamps.append(created)
     register_online_meta(online_tracks)
 
-    data["list"] = official_list + online_tracks
+    # issue #180：在线收藏按收藏时间穿插进官方当前页，新收藏与官方的新收藏一样排在
+    # 最前；此前一律接在整页官方条目之后，而且每一页都重复一遍。
+    data["list"] = await _favorites_page(
+        request, upstream_json, official_list, online_tracks, online_stamps, user_guid)
     data["total"] = official_total + len(online_tracks)
 
     return JSONResponse(content=upstream_json, status_code=upstream_resp.status_code, headers=resp_headers)
@@ -13893,6 +14787,8 @@ async def _ensure_daily_task(request: Request, user_guid: str, kind: str = "dail
             pass
     if time.time() - _EMPTY_BUILD_COOLDOWN.get(key, 0.0) < _EMPTY_BUILD_COOLDOWN_S:
         # 冷却期内：不重复构建（上方已把可返回的 done task 返回；此处是异常/无结果的兜底）
+        if kind == "daily" and dailyrec.llm_daily_enabled():
+            logger.info("[llm] daily_task_cooldown_hit user=%s key=%s", user_guid, key)
         done = _DAILY_TASKS.get(key)
         if done is not None:
             return done
@@ -13900,6 +14796,11 @@ async def _ensure_daily_task(request: Request, user_guid: str, kind: str = "dail
     epoch = _DAILY_EPOCHS[kind]
     async with _FAV_LOCK:
         favs = load_online_favorites(user_guid)
+    if kind == "daily" and dailyrec.llm_daily_enabled():
+        logger.info(
+            "[llm] daily_task_started user=%s day=%s model=%s protocol=%s timeout_s=%g",
+            user_guid, day, dailyrec.llm_model(), dailyrec.llm_protocol(), dailyrec.llm_timeout_s(),
+        )
     task = asyncio.create_task(
         dailyrec.get_or_build_daily(
             user_guid=user_guid,
@@ -14471,6 +15372,13 @@ def _align_playlist_card_guid(card: dict, requested_guid: str) -> dict:
     return card
 
 
+def _public_playlist_show_source(user_guid: str, entry: dict) -> bool:
+    """判断公共歌单卡片是否显示来源前缀：首页已订阅歌单始终保留，仅搜索发现的歌单跟随搜索开关。"""
+    if pubpl.selection_allows(CONF, user_guid, entry):
+        return True
+    return bool(CONF.get("search_show_source", True))
+
+
 @app.get("/music/api/v1/playlist/detail")
 async def playlist_detail(request: Request):
     raw_guid = str(request.query_params.get("guid") or "").strip()
@@ -14482,10 +15390,11 @@ async def playlist_detail(request: Request):
             return auth_resp or JSONResponse(content={"code": -1, "msg": "unauthorized", "data": None}, status_code=401)
         if not _public_playlist_allowed(user_guid, public_entry):
             return JSONResponse(content={"code": -1, "msg": "playlist not found", "data": None})
+        show_source = _public_playlist_show_source(user_guid, public_entry)
         try:
-            card = await pubpl.load_summary(request.app.state, public_entry)
+            card = await pubpl.load_summary(request.app.state, public_entry, show_source=show_source)
         except Exception:
-            card = pubpl.cached_card(pubpl.playlist_guid(public_entry))
+            card = pubpl.cached_card(pubpl.playlist_guid(public_entry), show_source=show_source)
         if card is None:
             return JSONResponse(content={"code": -1, "msg": "playlist not found", "data": None})
         tracks = pubpl.cached_tracks(pubpl.playlist_guid(public_entry))
@@ -14630,10 +15539,11 @@ async def playlist_batch_detail(request: Request):
         entry = pubpl.entry_from_guid(g)
         if entry is None or not _public_playlist_allowed(user_guid, entry):
             continue
+        show_source = _public_playlist_show_source(user_guid, entry)
         try:
-            card = await pubpl.load_summary(request.app.state, entry)
+            card = await pubpl.load_summary(request.app.state, entry, show_source=show_source)
         except Exception:
-            card = pubpl.cached_card(g)
+            card = pubpl.cached_card(g, show_source=show_source)
         if card is not None:
             tracks = pubpl.cached_tracks(g)
             if tracks is not None:
@@ -16442,14 +17352,88 @@ def _netease_artist_track_info(row: dict, fallback_album: str = "", fallback_cov
 def _artist_list_params(request: Request, max_size: int) -> tuple[int, int]:
     try:
         page = max(int(request.query_params.get("page") or 1), 1)
-        size = min(max(int(request.query_params.get("size") or 50), 1), max_size)
+        raw_size = int(request.query_params.get("size") or 50)
+        # 移动端部分客户端传 size=-1 请求全量列表，先保留 -1 由调用方按全量上限处理
+        if raw_size == -1:
+            return page, -1
+        size = min(max(raw_size, 1), max_size)
         return page, size
     except (TypeError, ValueError):
         return 1, 50
 
 
-def _artist_online_track_cards(infos: list[dict]) -> list[dict]:
-    tracks = [dict(build_online_track(info), createdAt=0, updatedAt=0) for info in infos]
+def _normalize_artist_refs(raw_artists: Any, track_guid: str) -> list[dict]:
+    """确保歌曲或专辑关联的歌手列表非空且包含整数时间戳。"""
+    refs: list[dict] = []
+    if isinstance(raw_artists, list):
+        for item in raw_artists:
+            if not isinstance(item, dict):
+                continue
+            ref = dict(item)
+            name = str(ref.get("name") or "").strip()
+            guid = str(ref.get("guid") or "").strip()
+            if not name and not guid:
+                continue
+            if not name:
+                ref["name"] = "未知艺术家"
+            if not guid:
+                ref["guid"] = fake_official_guid(f"{track_guid}:artist")
+            if ref.get("createdAt") is None:
+                ref["createdAt"] = 0
+            if ref.get("updatedAt") is None:
+                ref["updatedAt"] = 0
+            refs.append(ref)
+    if not refs:
+        refs.append({
+            "guid": fake_official_guid(f"{track_guid}:artist"),
+            "name": "未知艺术家",
+            "coverId": None,
+            "createdAt": 0,
+            "updatedAt": 0,
+        })
+    return refs
+
+
+def _normalize_track_album(raw_album: Any, track_guid: str, cover_id: Any) -> dict:
+    """规范化在线歌曲的专辑对象，避免名称为空或缺少时间戳与可空字段。"""
+    album_obj = dict(raw_album) if isinstance(raw_album, dict) else {}
+    if not str(album_obj.get("guid") or "").strip():
+        album_obj["guid"] = fake_official_guid(f"{track_guid}:album")
+    if not str(album_obj.get("name") or "").strip():
+        album_obj["name"] = "未知专辑"
+    if "coverId" not in album_obj:
+        album_obj["coverId"] = cover_id
+    if album_obj.get("createdAt") is None:
+        album_obj["createdAt"] = 0
+    if album_obj.get("updatedAt") is None:
+        album_obj["updatedAt"] = 0
+    album_obj.setdefault("releaseDate", None)
+    album_obj.setdefault("barcode", None)
+    if isinstance(album_obj.get("artists"), list):
+        album_obj["artists"] = _normalize_artist_refs(album_obj["artists"], album_obj["guid"])
+    return album_obj
+
+
+def _artist_online_track_cards(infos: list[dict], *, template: dict | None = None) -> list[dict]:
+    tracks: list[dict] = []
+    for info in infos:
+        base_track = dict(build_online_track(info), createdAt=0, updatedAt=0)
+        track_guid = str(base_track.get("guid") or "")
+        base_track.setdefault("year", None)
+        base_track.setdefault("discNo", None)
+        base_track.setdefault("trackNo", None)
+        base_track.setdefault("isrc", None)
+        base_track["artists"] = _normalize_artist_refs(base_track.get("artists"), track_guid)
+        base_track["album"] = _normalize_track_album(
+            base_track.get("album"), track_guid, base_track.get("coverId"),
+        )
+        if template:
+            # 继承同页官方歌曲骨架字段，确保移动端模型解析与本地曲目保持一致
+            merged = deepcopy(template)
+            merged.update(base_track)
+            tracks.append(merged)
+        else:
+            tracks.append(base_track)
     register_online_meta(tracks)
     return tracks
 
@@ -16493,13 +17477,20 @@ async def _merged_artist_response(request: Request, guid: str, kind: str) -> Res
         local = _artist_scoped_sort(local, kind, sort)
         if kind == "album" and "title" in sort.lower():
             online = _artist_scoped_sort(online, kind, sort)
-        start = (page - 1) * size
-        end = start + size
-        online_page = online[max(0, start - len(local)):max(0, end - len(local))]
+        if size == -1:
+            local_page = local
+            online_page = online
+        else:
+            start = (page - 1) * size
+            end = start + size
+            local_page = local[start:end]
+            online_page = online[max(0, start - len(local)):max(0, end - len(local))]
         provider = catalog["provider"]
-        online_cards = (_artist_online_track_cards(online_page) if kind == "track"
-                        else _artist_online_album_cards(provider, online_page))
-        payload = _artist_page_envelope(request, len(local) + len(online), local[start:end] + online_cards)
+        if kind == "track":
+            online_cards = _artist_online_track_cards(online_page, template=official_track_template(local))
+        else:
+            online_cards = _artist_online_album_cards(provider, online_page)
+        payload = _artist_page_envelope(request, len(local) + len(online), local_page + online_cards)
     return JSONResponse(content=disguise_client_json(payload))
 
 
@@ -16508,6 +17499,7 @@ async def track_artist_detail_list(request: Request):
     raw_guid = str(
         request.query_params.get("artistGUID")
         or request.query_params.get("artistGuid")
+        or request.query_params.get("artistId")
         or request.query_params.get("guid")
         or request.query_params.get("id")
         or ""
@@ -16523,7 +17515,10 @@ async def track_artist_detail_list(request: Request):
     if entry.get("pending") and not await _verify_pending_artist(entry):
         return JSONResponse(content={"code": -1, "msg": "该音源暂无法确认歌手身份", "data": None})
     source = str(entry.get("source") or "")
-    page, size = _artist_list_params(request, 100 if source == "netease" else 200)
+    max_size = 100 if source == "netease" else 200
+    page, size = _artist_list_params(request, max_size)
+    if size == -1:
+        page, size = 1, max_size
     sort = str(request.query_params.get("sort") or "").lower()
     order = "time" if "createdat" in sort else "hot"
     if not _artist_provider(entry):
@@ -16596,6 +17591,7 @@ async def album_artist_detail_list(request: Request):
     raw_guid = str(
         request.query_params.get("artistGUID")
         or request.query_params.get("artistGuid")
+        or request.query_params.get("artistId")
         or request.query_params.get("guid")
         or request.query_params.get("id")
         or ""
@@ -16611,6 +17607,8 @@ async def album_artist_detail_list(request: Request):
     if entry.get("pending") and not await _verify_pending_artist(entry):
         return JSONResponse(content={"code": -1, "msg": "该音源暂无法确认歌手身份", "data": None})
     page, size = _artist_list_params(request, 100)
+    if size == -1:
+        page, size = 1, 100
     if not _artist_provider(entry):
         return JSONResponse(content={"code": -1, "msg": "该音源暂不支持歌手专辑", "data": None})
     body = await _artist_online_page(request.app, entry, "albums", page, size)
@@ -16652,7 +17650,13 @@ def _artist_online_album_cards(entry: dict, rows: list) -> list[dict]:
                     artist_real_guid("lx", platform_id, item["artist_id"]),
                     source="lx", platform=platform_id, artist_id=item["artist_id"], name=artist_name,
                 )
-                album["artists"] = [{"guid": artist_fake, "name": artist_name, "coverId": None}]
+                album["artists"] = [{
+                    "guid": artist_fake,
+                    "name": artist_name,
+                    "coverId": None,
+                    "createdAt": 0,
+                    "updatedAt": 0,
+                }]
             albums.append(album)
     return albums
 
@@ -16684,7 +17688,7 @@ def _netease_album_card(
     card = _album_list_obj(guid, name, artist, guid, track_count)
     artist_refs = _track_artist_list({"artists": artists}, guid, "netease", artist, name) if artists else []
     if artist_refs:
-        card["artists"] = artist_refs
+        card["artists"] = _normalize_artist_refs(artist_refs, guid)
     return card
 
 
